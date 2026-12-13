@@ -4,7 +4,7 @@ use super::graph::{self, Live, Series};
 use super::tray::{Action, Tray};
 use super::widgets::*;
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2, vec2};
-use hushcore::config::{Config, Curve, FanMode, Mix, Preset, Profile, Rule, Trigger};
+use hushcore::config::{Config, Curve, FanMode, Mix, Preset, Profile, Rule, Theme, Trigger};
 use hushcore::engine::{Cmd, Shared, Snapshot};
 use hushcore::winutil;
 use std::collections::HashMap;
@@ -66,19 +66,23 @@ pub struct App {
     last_tray_sync: Instant,
     /// Easter egg: the logo is a real fan (angle rad, angular velocity rad/s).
     spin: (f32, f32),
+    /// The palette in use (light?) and when Windows' app mode was last read.
+    light: bool,
+    theme_checked: Instant,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, sh: Arc<Shared>, rx: Receiver<GuiCmd>, visible: Arc<AtomicBool>, hwnd: Arc<AtomicIsize>, start_visible: bool) -> Self {
         let ctx = cc.egui_ctx.clone();
         install_fonts(&ctx);
-        install_style(&ctx);
+        let light = want_light(sh.config.read().settings.theme);
+        install_style(&ctx, light);
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(h) = cc.window_handle() {
                 if let RawWindowHandle::Win32(w) = h.as_raw() {
                     hwnd.store(w.hwnd.get(), Ordering::Release);
-                    winutil::style_window(w.hwnd.get());
+                    style_titlebar(w.hwnd.get());
                     if !start_visible {
                         winutil::set_cloaked(w.hwnd.get(), true);
                     }
@@ -111,6 +115,8 @@ impl App {
             seen_alerts: Vec::new(),
             last_tray_sync: Instant::now() - Duration::from_secs(10),
             spin: (0.0, 0.0),
+            light,
+            theme_checked: Instant::now(),
         }
     }
 
@@ -198,13 +204,13 @@ impl App {
             let t = ui.ctx().animate_bool_responsive(resp.id, sel);
             let pill = Rect::from_center_size(rect.center(), vec2(40.0, 40.0));
             if sel || resp.hovered() {
-                ui.painter().rect_filled(pill, CornerRadius::same(10), if sel { SEL } else { WELL });
+                ui.painter().rect_filled(pill, CornerRadius::same(10), if sel { SEL() } else { WELL() });
             }
             if t > 0.0 {
                 let bar = Rect::from_min_size(pos2(rect.left(), rect.center().y - 9.0 * t), vec2(3.0, 18.0 * t));
-                ui.painter().rect_filled(bar, CornerRadius::same(2), ACCENT);
+                ui.painter().rect_filled(bar, CornerRadius::same(2), ACCENT());
             }
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, ic, icon(17.0), lerp_color(DIM, TEXT, t.max(if resp.hovered() { 0.6 } else { 0.0 })));
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, ic, icon(17.0), lerp_color(DIM(), TEXT(), t.max(if resp.hovered() { 0.6 } else { 0.0 })));
             if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.page = p;
             }
@@ -221,12 +227,12 @@ impl App {
             };
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new(title).font(semi(20.0)).color(TEXT));
+                ui.label(RichText::new(title).font(semi(20.0)).color(TEXT()));
                 let sub = match &s.chip {
                     Some(c) => format!("{c} · profile {} · {}", s.profile, s.profile_reason.to_lowercase()),
                     None => "No fan controller detected".into(),
                 };
-                ui.label(RichText::new(sub).font(reg(11.5)).color(DIM));
+                ui.label(RichText::new(sub).font(reg(11.5)).color(DIM()));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // Pause
@@ -253,19 +259,22 @@ impl App {
                 if segmented(ui, "quick-profile", &mut cur, &opts, w) {
                     self.sh.send(Cmd::SetProfile((cur != "Auto").then_some(cur)));
                 }
-                ui.add_space(4.0);
-                let (dot, txt, pulse) = if s.critical {
-                    (RED, "Critical".to_string(), true)
+                // Status chip, only when something is off the normal path.
+                let status = if s.critical {
+                    Some((RED(), "Critical", true))
                 } else if s.paused {
-                    (AMBER, "Paused".to_string(), false)
+                    Some((AMBER(), "Paused", false))
                 } else if s.chip.is_none() {
-                    (RED, "No controller".to_string(), false)
+                    Some((RED(), "No controller", false))
                 } else if s.calibration.is_some() {
-                    (VIOLET, "Calibrating".to_string(), true)
+                    Some((VIOLET(), "Calibrating", true))
                 } else {
-                    (GREEN, "Live".to_string(), false)
+                    None
                 };
-                chip(ui, dot, &txt, pulse);
+                if let Some((dot, txt, pulse)) = status {
+                    ui.add_space(4.0);
+                    chip(ui, dot, txt, pulse);
+                }
             });
         });
     }
@@ -276,7 +285,7 @@ impl App {
 
     fn overview(&mut self, ui: &mut Ui, s: &Snapshot, cfg: &Config) {
         if let Some((_, _, e)) = s.backends.iter().find(|(n, ok, _)| n == "Fans" && !ok) {
-            banner(ui, RED, &format!("Fan controller unavailable: {e}"));
+            banner(ui, RED(), &format!("Fan controller unavailable: {e}"));
         }
         let hist = self.sh.history.read();
         let w = ui.available_width();
@@ -340,7 +349,7 @@ impl App {
                 });
             }
         } else if s.chip.is_some() {
-            banner(ui, AMBER, "No fans are visible. Unhide headers in Fans & curves.");
+            banner(ui, AMBER(), "No fans are visible. Unhide headers in Fans & curves.");
         }
         ui.add_space(4.0);
 
@@ -359,7 +368,7 @@ impl App {
                 .iter()
                 .filter(|x| !x.hidden && !x.id.starts_with("ccd"))
                 .enumerate()
-                .map(|(i, x)| Series { key: format!("t:{}", x.id), label: &x.name, color: SERIES[i % SERIES.len()] })
+                .map(|(i, x)| Series { key: format!("t:{}", x.id), label: &x.name, color: SERIES()[i % SERIES().len()] })
                 .collect();
             legend(ui, &temps);
             graph::history_chart(ui, "temps", &hist, &temps, self.range_s, "°C", None, 190.0);
@@ -379,7 +388,7 @@ impl App {
                 .map(|(i, f)| Series {
                     key: format!("{}:{}", if self.fans_rpm { "rpm" } else { "duty" }, f.id),
                     label: &f.name,
-                    color: SERIES[(i + 1) % SERIES.len()],
+                    color: SERIES()[(i + 1) % SERIES().len()],
                 })
                 .collect();
             legend(ui, &fs);
@@ -393,7 +402,7 @@ impl App {
 
     fn fans_page(&mut self, ui: &mut Ui, s: &Snapshot, cfg: &Config) {
         if s.fans.is_empty() {
-            banner(ui, AMBER, "No fan headers available.");
+            banner(ui, AMBER(), "No fan headers available.");
             return;
         }
         if self.sel_fan.as_ref().is_none_or(|id| s.fan(id).is_none()) {
@@ -409,15 +418,15 @@ impl App {
                     let sel = self.sel_fan.as_deref() == Some(&f.id);
                     let (rect, resp) = ui.allocate_exact_size(vec2(list_w, 54.0), Sense::click());
                     let hov = resp.hovered();
-                    let fill = if sel { SEL } else if hov { WELL } else { CARD };
-                    ui.painter().rect(rect, CornerRadius::same(10), fill, Stroke::new(1.0, if sel { BORDER_HI } else { BORDER }), StrokeKind::Inside);
+                    let fill = if sel { SEL() } else if hov { WELL() } else { CARD() };
+                    ui.painter().rect(rect, CornerRadius::same(10), fill, Stroke::new(1.0, if sel { BORDER_HI() } else { BORDER() }), StrokeKind::Inside);
                     let alpha = if f.hidden { 0.45 } else { 1.0 };
-                    ui.painter().text(rect.min + vec2(14.0, 18.0), Align2::LEFT_CENTER, &f.name, semi(13.0), TEXT.gamma_multiply(alpha));
+                    ui.painter().text(rect.min + vec2(14.0, 18.0), Align2::LEFT_CENTER, &f.name, semi(13.0), TEXT().gamma_multiply(alpha));
                     let mode = cfg.profile(&profile).and_then(|p| p.fans.get(&f.id)).map(|m| m.label()).unwrap_or("BIOS");
-                    ui.painter().text(rect.min + vec2(14.0, 37.0), Align2::LEFT_CENTER, format!("{} · {}", f.id, mode), reg(11.0), DIM.gamma_multiply(alpha));
+                    ui.painter().text(rect.min + vec2(14.0, 37.0), Align2::LEFT_CENTER, format!("{} · {}", f.id, mode), reg(11.0), DIM().gamma_multiply(alpha));
                     let rpm = f.rpm.map(|r| format!("{r:.0}")).unwrap_or_else(|| "—".into());
-                    ui.painter().text(pos2(rect.right() - 14.0, rect.top() + 18.0), Align2::RIGHT_CENTER, rpm, mono(13.0), if f.stalled { RED } else { TEXT.gamma_multiply(alpha) });
-                    ui.painter().text(pos2(rect.right() - 14.0, rect.top() + 37.0), Align2::RIGHT_CENTER, format!("{:.0}%", f.duty), mono(11.0), DIM);
+                    ui.painter().text(pos2(rect.right() - 14.0, rect.top() + 18.0), Align2::RIGHT_CENTER, rpm, mono(13.0), if f.stalled { RED() } else { TEXT().gamma_multiply(alpha) });
+                    ui.painter().text(pos2(rect.right() - 14.0, rect.top() + 37.0), Align2::RIGHT_CENTER, format!("{:.0}%", f.duty), mono(11.0), DIM());
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.sel_fan = Some(f.id.clone());
                     }
@@ -425,7 +434,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     toggle(ui, &mut self.show_hidden);
-                    ui.label(RichText::new("Show hidden headers").font(reg(12.0)).color(MUTED));
+                    ui.label(RichText::new("Show hidden headers").font(reg(12.0)).color(MUTED()));
                 });
                 ui.add_space(8.0);
                 if button(ui, I_RULER, "Calibrate all fans", Kind::Secondary, Some(list_w), 32.0)
@@ -457,14 +466,14 @@ impl App {
                     let id = f.id.clone();
                     self.sh.edit_config(|c| c.fans.entry(id).or_default().name = name);
                 }
-                ui.label(RichText::new(f.id.as_str()).font(mono(11.0)).color(FAINT));
+                ui.label(RichText::new(f.id.as_str()).font(mono(11.0)).color(FAINT()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let mut vis = !info.hidden;
                     if toggle(ui, &mut vis).on_hover_text("Show this header in the overview, boost and critical override").changed() {
                         let id = f.id.clone();
                         self.sh.edit_config(|c| c.fans.entry(id).or_default().hidden = !vis);
                     }
-                    ui.label(RichText::new("Visible").font(reg(12.0)).color(MUTED));
+                    ui.label(RichText::new("Visible").font(reg(12.0)).color(MUTED()));
                     ui.add_space(10.0);
                     let calibrating = s.calibration.as_ref().is_some_and(|c| c.fan == f.id);
                     if calibrating {
@@ -479,11 +488,11 @@ impl App {
             ui.add_space(6.0);
             // Live readout strip.
             ui.horizontal(|ui| {
-                stat(ui, "Speed", f.rpm.map(|r| format!("{r:.0} rpm")).unwrap_or_else(|| "—".into()), if f.stalled { RED } else { TEXT });
-                stat(ui, "Duty", format!("{:.0} %", f.duty), TEXT);
-                stat(ui, "Target", f.target.map(|t| format!("{t:.0} %")).unwrap_or_else(|| "BIOS".into()), ACCENT);
-                stat(ui, "Sees", f.source_temp.map(|t| format!("{t:.1} °C")).unwrap_or_else(|| "—".into()), f.source_temp.map(temp_color).unwrap_or(DIM));
-                stat(ui, "State", f.mode.clone(), MUTED);
+                stat(ui, "Speed", f.rpm.map(|r| format!("{r:.0} rpm")).unwrap_or_else(|| "—".into()), if f.stalled { RED() } else { TEXT() });
+                stat(ui, "Duty", format!("{:.0} %", f.duty), TEXT());
+                stat(ui, "Target", f.target.map(|t| format!("{t:.0} %")).unwrap_or_else(|| "BIOS".into()), ACCENT());
+                stat(ui, "Sees", f.source_temp.map(|t| format!("{t:.1} °C")).unwrap_or_else(|| "—".into()), f.source_temp.map(temp_color).unwrap_or(DIM()));
+                stat(ui, "State", f.mode.clone(), MUTED());
             });
             if let Some(c) = s.calibration.as_ref().filter(|c| c.fan == f.id) {
                 ui.add_space(6.0);
@@ -492,8 +501,8 @@ impl App {
             if f.overridden {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    tag(ui, "OVERRIDE", Color32::BLACK, AMBER);
-                    ui.label(RichText::new("Set from the command line — the profile below is ignored until cleared.").font(reg(12.0)).color(MUTED));
+                    tag(ui, "OVERRIDE", ON_ACCENT(), AMBER());
+                    ui.label(RichText::new("Set from the command line — the profile below is ignored until cleared.").font(reg(12.0)).color(MUTED()));
                     if button(ui, "", "Clear", Kind::Ghost, None, 26.0).clicked() {
                         self.sh.send(Cmd::Override { fan: f.id.clone(), mode: None });
                     }
@@ -511,9 +520,9 @@ impl App {
                     self.edit_profile = Some(p);
                 }
                 if profile == s.profile {
-                    tag(ui, "ACTIVE", Color32::BLACK, ACCENT);
+                    tag(ui, "ACTIVE", ON_ACCENT(), ACCENT());
                 } else {
-                    ui.label(RichText::new(format!("editing · active is {}", s.profile)).font(reg(11.5)).color(DIM));
+                    ui.label(RichText::new(format!("editing · active is {}", s.profile)).font(reg(11.5)).color(DIM()));
                 }
             });
             ui.add_space(6.0);
@@ -538,7 +547,7 @@ impl App {
             ui.add_space(8.0);
             match mode.clone() {
                 FanMode::Bios => {
-                    ui.label(RichText::new("The motherboard's own Smart Fan curve drives this header (Hush only monitors it).").font(reg(12.5)).color(MUTED));
+                    ui.label(RichText::new("The motherboard's own Smart Fan curve drives this header (Hush only monitors it).").font(reg(12.5)).color(MUTED()));
                 }
                 FanMode::Fixed { mut duty } => {
                     if slider(ui, "Duty", "Constant speed", &mut duty, 0.0..=100.0, 1.0, 50.0, |v| format!("{v:.0} %")) {
@@ -546,7 +555,7 @@ impl App {
                     }
                     if let Some(c) = &calib {
                         if let Some(r) = c.rpm_at(duty) {
-                            ui.label(RichText::new(format!("≈ {r:.0} rpm (from calibration)")).font(reg(11.5)).color(DIM));
+                            ui.label(RichText::new(format!("≈ {r:.0} rpm (from calibration)")).font(reg(11.5)).color(DIM()));
                         }
                     }
                 }
@@ -582,7 +591,7 @@ impl App {
                     });
                     // Source sensors.
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Follows").font(semi(12.0)).color(MUTED));
+                        ui.label(RichText::new("Follows").font(semi(12.0)).color(MUTED()));
                         let shown: Vec<_> = s.sensors.iter().filter(|x| !x.hidden || c.source.sensors.contains(&x.id)).collect();
                         for x in shown {
                             let on = c.source.sensors.contains(&x.id);
@@ -610,18 +619,18 @@ impl App {
                     ui.add_space(4.0);
                     let live = Live { temp: f.source_temp.filter(|_| profile == s.profile), duty: f.duty, target: f.target };
                     changed |= graph::curve_editor(ui, &format!("curve-{}", f.id), &mut c, &live, calib.as_ref(), 300.0);
-                    ui.label(RichText::new("Drag points · double-click to add · right-click to remove · Shift for 0.5 steps").font(reg(11.0)).color(FAINT));
+                    ui.label(RichText::new("Drag points · double-click to add · right-click to remove · Shift for 0.5 steps").font(reg(11.0)).color(FAINT()));
 
                     ui.add_space(6.0);
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
-                    ui.painter().text(r.left_center(), Align2::LEFT_CENTER, if self.advanced { I_CHEVRON_D } else { I_CHEVRON_R }, icon(10.0), MUTED);
-                    ui.painter().text(r.left_center() + vec2(18.0, 0.0), Align2::LEFT_CENTER, "Smart tuning", semi(12.5), TEXT);
+                    ui.painter().text(r.left_center(), Align2::LEFT_CENTER, if self.advanced { I_CHEVRON_D } else { I_CHEVRON_R }, icon(10.0), MUTED());
+                    ui.painter().text(r.left_center() + vec2(18.0, 0.0), Align2::LEFT_CENTER, "Smart tuning", semi(12.5), TEXT());
                     ui.painter().text(
                         r.right_center(),
                         Align2::RIGHT_CENTER,
                         format!("hyst {:.0}° · smooth {:.0}s · look-ahead {:.0}s · ramp ↑{:.0} ↓{:.0} %/s", c.hysteresis, c.smoothing, c.lookahead, c.ramp_up, c.ramp_down),
                         reg(11.0),
-                        DIM,
+                        DIM(),
                     );
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.advanced = !self.advanced;
@@ -661,9 +670,9 @@ impl App {
         card(ui, "Response", |ui| match &calib {
             Some(c) => {
                 ui.horizontal(|ui| {
-                    stat(ui, "Max", format!("{:.0} rpm", c.max_rpm), TEXT);
-                    stat(ui, "Stalls below", format!("{:.0} %", c.stop_duty), if c.stop_duty > 0.0 { AMBER } else { DIM });
-                    stat(ui, "Starts at", format!("{:.0} %", c.start_duty), TEXT);
+                    stat(ui, "Max", format!("{:.0} rpm", c.max_rpm), TEXT());
+                    stat(ui, "Stalls below", format!("{:.0} %", c.stop_duty), if c.stop_duty > 0.0 { AMBER() } else { DIM() });
+                    stat(ui, "Starts at", format!("{:.0} %", c.start_duty), TEXT());
                 });
                 graph::rpm_chart(ui, c, f.duty, 120.0);
             }
@@ -671,7 +680,7 @@ impl App {
                 ui.label(
                     RichText::new("Not calibrated yet. Calibration measures this fan's speed range so Hush never drives it into a stall and kick-starts it reliably.")
                         .font(reg(12.0))
-                        .color(DIM),
+                        .color(DIM()),
                 );
             }
         });
@@ -707,9 +716,9 @@ impl App {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Now").font(semi(12.0)).color(MUTED));
-                tag(ui, &s.profile.to_uppercase(), Color32::BLACK, ACCENT);
-                ui.label(RichText::new(&s.profile_reason).font(reg(12.0)).color(DIM));
+                ui.label(RichText::new("Now").font(semi(12.0)).color(MUTED()));
+                tag(ui, &s.profile.to_uppercase(), ON_ACCENT(), ACCENT());
+                ui.label(RichText::new(&s.profile_reason).font(reg(12.0)).color(DIM()));
             });
         });
 
@@ -719,16 +728,16 @@ impl App {
             let mut remove = None;
             let mut swap = None;
             if rules.is_empty() {
-                ui.label(RichText::new("No rules yet. Add one below, e.g. Performance while a game is fullscreen, Silent at night.").font(reg(12.0)).color(DIM));
+                ui.label(RichText::new("No rules yet. Add one below, e.g. Performance while a game is fullscreen, Silent at night.").font(reg(12.0)).color(DIM()));
             }
             let n = rules.len();
             for (i, r) in rules.iter_mut().enumerate() {
-                egui::Frame::new().fill(WELL).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                egui::Frame::new().fill(WELL()).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         changed |= toggle(ui, &mut r.enabled).changed();
                         ui.add_space(4.0);
-                        ui.label(RichText::new(r.trigger.label()).font(semi(12.5)).color(if r.enabled { TEXT } else { DIM }));
+                        ui.label(RichText::new(r.trigger.label()).font(semi(12.5)).color(if r.enabled { TEXT() } else { DIM() }));
                         ui.add_space(4.0);
                         changed |= self.trigger_editor(ui, i, &mut r.trigger, s);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -742,7 +751,7 @@ impl App {
                                 swap = Some((i, i - 1));
                             }
                             changed |= dropdown(ui, ("rule-p", i), &mut r.profile, &names, 130.0);
-                            ui.label(RichText::new("→").font(reg(14.0)).color(DIM));
+                            ui.label(RichText::new("→").font(reg(14.0)).color(DIM()));
                         });
                     });
                 });
@@ -810,7 +819,7 @@ impl App {
                         self.sh.send(Cmd::SetProfile(None));
                     }
                     let modes: Vec<String> = s.fans.iter().filter(|f| !f.hidden).map(|f| p.fans.get(&f.id).map(|m| m.label()).unwrap_or("BIOS").to_string()).collect();
-                    ui.label(RichText::new(modes.join(" · ")).font(reg(11.5)).color(DIM));
+                    ui.label(RichText::new(modes.join(" · ")).font(reg(11.5)).color(DIM()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if cfg.profiles.len() > 1 && button(ui, I_DELETE, "", Kind::Ghost, Some(28.0), 28.0).on_hover_text("Delete profile").clicked() {
                             del = Some(p.name.clone());
@@ -878,21 +887,21 @@ impl App {
                 }
             }
             Trigger::Time { from, to } => {
-                ui.label(RichText::new("from").font(reg(12.0)).color(DIM));
+                ui.label(RichText::new("from").font(reg(12.0)).color(DIM()));
                 changed |= text_field(ui, from, "23:00", 64.0).changed();
-                ui.label(RichText::new("to").font(reg(12.0)).color(DIM));
+                ui.label(RichText::new("to").font(reg(12.0)).color(DIM()));
                 changed |= text_field(ui, to, "07:00", 64.0).changed();
                 let valid = hushcore::config::parse_hm(from).is_some() && hushcore::config::parse_hm(to).is_some();
                 if !valid {
-                    ui.label(RichText::new("use HH:MM").font(reg(11.5)).color(RED));
+                    ui.label(RichText::new("use HH:MM").font(reg(11.5)).color(RED()));
                 }
             }
             Trigger::Fullscreen => {
-                ui.label(RichText::new("a game or video is fullscreen in the foreground").font(reg(12.0)).color(DIM));
+                ui.label(RichText::new("a game or video is fullscreen in the foreground").font(reg(12.0)).color(DIM()));
             }
             Trigger::Idle { minutes } => {
                 let mut m = *minutes as f32;
-                ui.label(RichText::new("for").font(reg(12.0)).color(DIM));
+                ui.label(RichText::new("for").font(reg(12.0)).color(DIM()));
                 if ui.add(egui::DragValue::new(&mut m).range(1.0..=240.0).speed(0.3).suffix(" min")).changed() {
                     *minutes = m as u32;
                     changed = true;
@@ -901,7 +910,7 @@ impl App {
             Trigger::Above { sensor, temp } => {
                 let ids: Vec<String> = s.sensors.iter().map(|x| x.id.clone()).collect();
                 changed |= dropdown(ui, ("above-s", i), sensor, &ids, 110.0);
-                ui.label(RichText::new("≥").font(reg(13.0)).color(DIM));
+                ui.label(RichText::new("≥").font(reg(13.0)).color(DIM()));
                 changed |= ui.add(egui::DragValue::new(temp).range(30.0..=100.0).speed(0.3).suffix(" °C")).changed();
             }
         }
@@ -915,6 +924,13 @@ impl App {
     fn settings(&mut self, ui: &mut Ui, s: &Snapshot, cfg: &Config) {
         let st = cfg.settings.clone();
         card(ui, "General", |ui| {
+            row(ui, "Theme", "System follows Windows' light / dark app mode", 240.0, |ui| {
+                let mut t = st.theme;
+                if segmented(ui, "theme", &mut t, &[(Theme::System, "System"), (Theme::Dark, "Dark"), (Theme::Light, "Light")], 230.0) {
+                    self.sh.edit_config(|c| c.settings.theme = t);
+                    self.theme_checked = Instant::now() - Duration::from_secs(10);
+                }
+            });
             row(ui, "Start with Windows", "Runs elevated at logon through Task Scheduler — no UAC prompt", 44.0, |ui| {
                 let mut on = self.startup;
                 if toggle(ui, &mut on).changed() {
@@ -979,7 +995,7 @@ impl App {
                             }
                         });
                     }
-                    ui.label(RichText::new(&x.id).font(mono(11.0)).color(FAINT));
+                    ui.label(RichText::new(&x.id).font(mono(11.0)).color(FAINT()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let mut vis = !x.hidden;
                         if toggle(ui, &mut vis).changed() {
@@ -999,9 +1015,9 @@ impl App {
         card(ui, "Hardware", |ui| {
             for (n, ok, d) in &s.backends {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(if *ok { I_CHECK } else { I_WARN }).font(icon(12.0)).color(if *ok { GREEN } else { AMBER }));
-                    ui.label(RichText::new(n).font(semi(12.5)).color(TEXT));
-                    ui.label(RichText::new(d).font(reg(12.0)).color(DIM));
+                    ui.label(RichText::new(if *ok { I_CHECK } else { I_WARN }).font(icon(12.0)).color(if *ok { GREEN() } else { AMBER() }));
+                    ui.label(RichText::new(n).font(semi(12.5)).color(TEXT()));
+                    ui.label(RichText::new(d).font(reg(12.0)).color(DIM()));
                 });
             }
             if let Some(name) = &s.nbfc_found {
@@ -1013,21 +1029,29 @@ impl App {
                             Err(e) => hushcore::log(format!("nbfc install: {e}")),
                         }
                     }
-                    ui.label(
-                        RichText::new(format!("nbfc-linux has a fan config for {name}. Community-made and untested by Hush: watch the fans and temperatures after switching it on."))
-                            .font(reg(12.0))
-                            .color(AMBER),
-                    );
+                    if s.nbfc_tested {
+                        ui.label(
+                            RichText::new(format!("Hush has a fan config for {name}, tested on this model by a Hush user. Fan speed control and real RPM."))
+                                .font(reg(12.0))
+                                .color(GREEN()),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!("nbfc-linux has a fan config for {name}. Community-made and untested by Hush: watch the fans and temperatures after switching it on."))
+                                .font(reg(12.0))
+                                .color(AMBER()),
+                        );
+                    }
                 });
             }
-            ui.label(RichText::new("Driver: PawnIO (signed, sandboxed modules) · GPU fans are never touched, the graphics driver keeps them.").font(reg(11.5)).color(FAINT));
+            ui.label(RichText::new("Driver: PawnIO (signed, sandboxed modules) · GPU fans are never touched, the graphics driver keeps them.").font(reg(11.5)).color(FAINT()));
         });
         card(ui, "Command line", |ui| {
             let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.display().to_string())).unwrap_or_default();
             let in_path = std::env::var("PATH").unwrap_or_default().split(';').any(|p| p.trim_end_matches('\\').eq_ignore_ascii_case(dir.trim_end_matches('\\')));
             row(ui, "hush.exe", &dir, 150.0, |ui| {
                 if in_path || user_path_contains(&dir) {
-                    tag(ui, "IN PATH", Color32::BLACK, GREEN);
+                    tag(ui, "IN PATH", ON_ACCENT(), GREEN());
                 } else if button(ui, I_TERMINAL, "Add to PATH", Kind::Secondary, None, 28.0).clicked() {
                     match add_to_user_path(&dir) {
                         Ok(()) => self.toast("Added — open a new terminal and run `hush status`"),
@@ -1036,11 +1060,11 @@ impl App {
                 }
             });
             let ex = "hush status              hush status --watch --json\nhush profile silent      hush profile auto\nhush set fan2 60         hush set pump bios\nhush set fan7 performance  hush reset\nhush boost 30            hush pause / resume\nhush calibrate all       hush quit";
-            egui::Frame::new().fill(Color32::from_rgb(5, 5, 7)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(12)).show(ui, |ui| {
+            egui::Frame::new().fill(CODE()).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(ex).font(mono(12.0)).color(MUTED));
+                ui.label(RichText::new(ex).font(mono(12.0)).color(MUTED()));
             });
-            ui.label(RichText::new(r"Scripts can also talk JSON to \\.\pipe\hush directly (see README).").font(reg(11.5)).color(FAINT));
+            ui.label(RichText::new(r"Scripts can also talk JSON to \\.\pipe\hush directly (see README).").font(reg(11.5)).color(FAINT()));
         });
         card(ui, "", |ui| {
             row(ui, "Exit Hush", "Every fan goes back to the BIOS Smart Fan curve", 170.0, |ui| {
@@ -1050,8 +1074,8 @@ impl App {
             });
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Hush {} · by visiuun ·", env!("CARGO_PKG_VERSION"))).font(reg(11.5)).color(FAINT));
-            ui.hyperlink_to(RichText::new("github.com/visiuun/hush").font(reg(11.5)).color(DIM), "https://github.com/visiuun/hush");
+            ui.label(RichText::new(format!("Hush {} · by visiuun ·", env!("CARGO_PKG_VERSION"))).font(reg(11.5)).color(FAINT()));
+            ui.hyperlink_to(RichText::new("github.com/visiuun/hush").font(reg(11.5)).color(DIM()), "https://github.com/visiuun/hush");
         });
     }
 }
@@ -1066,13 +1090,13 @@ fn logo_mark(ui: &mut Ui, c: Pos2, r: f32, angle: f32, vel: f32) {
     // Motion blur: at speed the blades smear into a translucent disc, like a real fan.
     let blur = (vel / 70.0).clamp(0.0, 1.0);
     if blur > 0.0 {
-        p.circle_filled(c, r * 1.02, ACCENT.gamma_multiply(0.16 * blur));
+        p.circle_filled(c, r * 1.02, ACCENT().gamma_multiply(0.16 * blur));
     }
     let ghosts = if vel > 12.0 { 3 } else { 1 };
     for g in (0..ghosts).rev() {
         let lag = g as f32 * vel * 0.006;
         let alpha = if g == 0 { 1.0 - 0.65 * blur } else { 0.22 * (1.0 - g as f32 / ghosts as f32) };
-        let col = ACCENT.gamma_multiply(alpha);
+        let col = ACCENT().gamma_multiply(alpha);
         for b in 0..blades {
             let a0 = angle - lag + b as f32 / blades as f32 * std::f32::consts::TAU;
             let mut pts = Vec::new();
@@ -1087,8 +1111,8 @@ fn logo_mark(ui: &mut Ui, c: Pos2, r: f32, angle: f32, vel: f32) {
             p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
         }
     }
-    p.circle_filled(c, r * 0.22, Color32::BLACK);
-    p.circle_stroke(c, r * 0.22, Stroke::new(1.5, ACCENT));
+    p.circle_filled(c, r * 0.22, BG());
+    p.circle_stroke(c, r * 0.22, Stroke::new(1.5, ACCENT()));
 }
 
 fn banner(ui: &mut Ui, col: Color32, text: &str) {
@@ -1101,7 +1125,7 @@ fn banner(ui: &mut Ui, col: Color32, text: &str) {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(I_WARN).font(icon(13.0)).color(col));
-                ui.label(RichText::new(text).font(reg(12.5)).color(TEXT));
+                ui.label(RichText::new(text).font(reg(12.5)).color(TEXT()));
             });
         });
 }
@@ -1111,7 +1135,7 @@ fn legend(ui: &mut Ui, series: &[Series]) {
         for s in series {
             let (r, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 3.5, s.color);
-            ui.label(RichText::new(s.label).font(reg(11.5)).color(MUTED));
+            ui.label(RichText::new(s.label).font(reg(11.5)).color(MUTED()));
             ui.add_space(6.0);
         }
     });
@@ -1121,7 +1145,7 @@ fn stat(ui: &mut Ui, label: &str, value: String, col: Color32) {
     ui.vertical(|ui| {
         ui.set_width(118.0);
         ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(RichText::new(label.to_uppercase()).font(semi(9.5)).color(DIM).extra_letter_spacing(1.0));
+        ui.label(RichText::new(label.to_uppercase()).font(semi(9.5)).color(DIM()).extra_letter_spacing(1.0));
         ui.label(RichText::new(value).font(mono(15.0)).color(col));
     });
 }
@@ -1129,24 +1153,24 @@ fn stat(ui: &mut Ui, label: &str, value: String, col: Color32) {
 fn progress(ui: &mut Ui, f: f32, text: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     let rail = Rect::from_min_size(pos2(r.left(), r.bottom() - 4.0), vec2(r.width(), 4.0));
-    ui.painter().rect_filled(rail, CornerRadius::same(2), WELL_HOVER);
-    ui.painter().rect_filled(Rect::from_min_size(rail.min, vec2(rail.width() * f.clamp(0.0, 1.0), 4.0)), CornerRadius::same(2), VIOLET);
-    ui.painter().text(r.left_top(), Align2::LEFT_TOP, text, reg(11.5), MUTED);
+    ui.painter().rect_filled(rail, CornerRadius::same(2), WELL_HOVER());
+    ui.painter().rect_filled(Rect::from_min_size(rail.min, vec2(rail.width() * f.clamp(0.0, 1.0), 4.0)), CornerRadius::same(2), VIOLET());
+    ui.painter().text(r.left_top(), Align2::LEFT_TOP, text, reg(11.5), MUTED());
     ui.ctx().request_repaint_after(Duration::from_millis(200));
 }
 
 fn metric_tile(ui: &mut Ui, w: f32, title: &str, temp: Option<f32>, subs: &[String], hist: Option<&std::collections::VecDeque<f32>>) {
     let (rect, _) = ui.allocate_exact_size(vec2(w, 116.0), Sense::hover());
     let p = ui.painter();
-    p.rect(rect, CornerRadius::same(14), CARD, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-    p.text(rect.min + vec2(16.0, 20.0), Align2::LEFT_CENTER, title.to_uppercase(), semi(10.5), DIM);
-    let col = temp.map(temp_color).unwrap_or(DIM);
+    p.rect(rect, CornerRadius::same(14), CARD(), Stroke::new(1.0, BORDER()), StrokeKind::Inside);
+    p.text(rect.min + vec2(16.0, 20.0), Align2::LEFT_CENTER, title.to_uppercase(), semi(10.5), DIM());
+    let col = temp.map(temp_color).unwrap_or(DIM());
     let big = temp.map(|t| format!("{t:.0}")).unwrap_or_else(|| "—".into());
-    let br = p.text(rect.min + vec2(14.0, 58.0), Align2::LEFT_CENTER, &big, light(40.0), TEXT);
+    let br = p.text(rect.min + vec2(14.0, 58.0), Align2::LEFT_CENTER, &big, light(40.0), TEXT());
     p.text(pos2(br.right() + 3.0, br.top() + 9.0), Align2::LEFT_CENTER, "°C", reg(13.0), col);
     let subs: Vec<&String> = subs.iter().filter(|s| !s.is_empty()).collect();
     for (i, s) in subs.iter().enumerate() {
-        p.text(rect.min + vec2(16.0, 92.0 + 0.0 * i as f32) + vec2(i as f32 * 86.0, 0.0), Align2::LEFT_CENTER, s.as_str(), mono(11.0), MUTED);
+        p.text(rect.min + vec2(16.0, 92.0 + 0.0 * i as f32) + vec2(i as f32 * 86.0, 0.0), Align2::LEFT_CENTER, s.as_str(), mono(11.0), MUTED());
     }
     p.circle_filled(pos2(rect.right() - 18.0, rect.top() + 20.0), 3.5, col);
     let spark = Rect::from_min_max(pos2(rect.left() + w * 0.48, rect.top() + 34.0), pos2(rect.right() - 14.0, rect.bottom() - 30.0));
@@ -1156,29 +1180,29 @@ fn metric_tile(ui: &mut Ui, w: f32, title: &str, temp: Option<f32>, subs: &[Stri
 fn fan_card(ui: &mut Ui, w: f32, f: &hushcore::engine::FanView, calib: Option<&hushcore::config::Calibration>, hist: Option<&std::collections::VecDeque<f32>>) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 112.0), Sense::click());
     let hov = resp.hovered();
-    ui.painter().rect(rect, CornerRadius::same(14), if hov { CARD_HI } else { CARD }, Stroke::new(1.0, if f.stalled { RED } else if hov { BORDER_HI } else { BORDER }), StrokeKind::Inside);
+    ui.painter().rect(rect, CornerRadius::same(14), if hov { CARD_HI() } else { CARD() }, Stroke::new(1.0, if f.stalled { RED() } else if hov { BORDER_HI() } else { BORDER() }), StrokeKind::Inside);
     let c = pos2(rect.left() + 44.0, rect.center().y + 2.0);
     let col = match f.mode.as_str() {
-        "BIOS" | "Paused" => MUTED,
-        "Boost" | "Critical" => AMBER,
-        "Calibrating" => VIOLET,
-        _ => ACCENT,
+        "BIOS" | "Paused" => MUTED(),
+        "Boost" | "Critical" => AMBER(),
+        "Calibrating" => VIOLET(),
+        _ => ACCENT(),
     };
     graph::ring(ui, c, 26.0, f.duty, col);
     let p = ui.painter();
-    p.text(c, Align2::CENTER_CENTER, format!("{:.0}", f.duty), mono(14.0), TEXT);
-    p.text(c + vec2(0.0, 17.0), Align2::CENTER_CENTER, "%", reg(9.5), DIM);
+    p.text(c, Align2::CENTER_CENTER, format!("{:.0}", f.duty), mono(14.0), TEXT());
+    p.text(c + vec2(0.0, 17.0), Align2::CENTER_CENTER, "%", reg(9.5), DIM());
     let x = rect.left() + 86.0;
-    p.text(pos2(x, rect.top() + 22.0), Align2::LEFT_CENTER, &f.name, semi(13.0), TEXT);
+    p.text(pos2(x, rect.top() + 22.0), Align2::LEFT_CENTER, &f.name, semi(13.0), TEXT());
     let rpm = f.rpm.map(|r| format!("{r:.0}")).unwrap_or_else(|| "—".into());
-    let rr = p.text(pos2(x, rect.top() + 52.0), Align2::LEFT_CENTER, &rpm, light(26.0), if f.stalled { RED } else { TEXT });
-    p.text(pos2(rr.right() + 4.0, rr.center().y + 4.0), Align2::LEFT_CENTER, "rpm", reg(11.0), DIM);
+    let rr = p.text(pos2(x, rect.top() + 52.0), Align2::LEFT_CENTER, &rpm, light(26.0), if f.stalled { RED() } else { TEXT() });
+    p.text(pos2(rr.right() + 4.0, rr.center().y + 4.0), Align2::LEFT_CENTER, "rpm", reg(11.0), DIM());
     let sub = match (f.source_temp, f.stalled) {
         (_, true) => "STALLED".to_string(),
         (Some(t), _) => format!("{} · {t:.0}°", f.mode),
         _ => f.mode.clone(),
     };
-    p.text(pos2(x, rect.bottom() - 18.0), Align2::LEFT_CENTER, sub, reg(11.0), if f.stalled { RED } else { col });
+    p.text(pos2(x, rect.bottom() - 18.0), Align2::LEFT_CENTER, sub, reg(11.0), if f.stalled { RED() } else { col });
     let spark = Rect::from_min_max(pos2(rect.right() - w * 0.3, rect.top() + 40.0), pos2(rect.right() - 12.0, rect.bottom() - 30.0));
     let range = calib.map(|c| (0.0, c.max_rpm.max(100.0)));
     graph::sparkline(ui, spark, hist, 120, col.gamma_multiply(0.8), range);
@@ -1190,7 +1214,7 @@ fn sensor_chip(ui: &mut Ui, name: &str, v: f32, on: bool) -> egui::Response {
     let w = text_w(ui, &txt, semi(11.5)) + 22.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
     let hov = resp.hovered();
-    let (fill, stroke, fg) = if on { (ACCENT_DIM, ACCENT.gamma_multiply(0.6), ACCENT) } else { (if hov { WELL_HOVER } else { WELL }, BORDER_HI, MUTED) };
+    let (fill, stroke, fg) = if on { (ACCENT_DIM(), ACCENT().gamma_multiply(0.6), ACCENT()) } else { (if hov { WELL_HOVER() } else { WELL() }, BORDER_HI(), MUTED()) };
     ui.painter().rect(rect, CornerRadius::same(13), fill, Stroke::new(1.0, stroke), StrokeKind::Inside);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, txt, semi(11.5), fg);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1232,8 +1256,45 @@ fn add_to_user_path(dir: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+fn want_light(t: Theme) -> bool {
+    match t {
+        Theme::Dark => false,
+        Theme::Light => true,
+        Theme::System => winutil::system_light_theme(),
+    }
+}
+
+/// Title bar in the page colour.
+fn style_titlebar(h: isize) {
+    let bgr = |c: Color32| (c.b() as u32) << 16 | (c.g() as u32) << 8 | c.r() as u32;
+    let border = if is_light() { BORDER_HI() } else { Color32::from_rgb(26, 26, 31) };
+    winutil::style_window(h, is_light(), bgr(BG()), bgr(border));
+}
+
+impl App {
+    /// Follows the Theme setting, and Windows' app mode when it's `System` (read every 2 s).
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        let theme = self.sh.config.read().settings.theme;
+        if theme == Theme::System && self.theme_checked.elapsed() < Duration::from_secs(2) && self.light == is_light() {
+            return;
+        }
+        self.theme_checked = Instant::now();
+        let light = want_light(theme);
+        if light != self.light {
+            self.light = light;
+            install_style(ctx, light);
+            let h = self.hwnd.load(Ordering::Acquire);
+            if h != 0 {
+                style_titlebar(h);
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_theme(ctx);
         if self.pending_hide > 0 {
             self.pending_hide -= 1;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -1312,14 +1373,14 @@ impl eframe::App for App {
         egui::Panel::left("nav")
             .exact_size(66.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, Color32::from_rgb(14, 14, 17))))
+            .frame(egui::Frame::new().fill(BG()).stroke(Stroke::new(1.0, BORDER())))
             .show(ui, |ui| self.nav(ui));
 
         egui::Panel::top("top")
-            .frame(egui::Frame::new().fill(BG).inner_margin(Margin { left: 24, right: 24, top: 16, bottom: 12 }))
+            .frame(egui::Frame::new().fill(BG()).inner_margin(Margin { left: 24, right: 24, top: 16, bottom: 12 }))
             .show(ui, |ui| self.top_bar(ui, &snap, &cfg));
 
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin { left: 24, right: 16, top: 4, bottom: 0 })).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG()).inner_margin(Margin { left: 24, right: 16, top: 4, bottom: 0 })).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_width(ui.available_width() - 8.0);
                 ui.spacing_mut().item_spacing.y = 12.0;
@@ -1343,9 +1404,9 @@ impl eframe::App for App {
                 let w = (text_w(ui, msg, font.clone()) + 40.0).min(560.0);
                 let r = Rect::from_min_size(pos2(screen.center().x - w / 2.0 + 33.0, screen.bottom() - 58.0), vec2(w, 36.0));
                 let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("toast")));
-                p.rect(r, CornerRadius::same(18), CARD_HI.gamma_multiply(a), Stroke::new(1.0, BORDER_HI.gamma_multiply(a)), StrokeKind::Inside);
-                p.circle_filled(pos2(r.left() + 18.0, r.center().y), 3.5, ACCENT.gamma_multiply(a));
-                p.text(pos2(r.left() + 30.0, r.center().y), Align2::LEFT_CENTER, msg, font, TEXT.gamma_multiply(a));
+                p.rect(r, CornerRadius::same(18), CARD_HI().gamma_multiply(a), Stroke::new(1.0, BORDER_HI().gamma_multiply(a)), StrokeKind::Inside);
+                p.circle_filled(pos2(r.left() + 18.0, r.center().y), 3.5, ACCENT().gamma_multiply(a));
+                p.text(pos2(r.left() + 30.0, r.center().y), Align2::LEFT_CENTER, msg, font, TEXT().gamma_multiply(a));
                 ctx.request_repaint_after(Duration::from_millis(100));
             } else {
                 self.toast = None;
@@ -1354,6 +1415,7 @@ impl eframe::App for App {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 1.0]
+        let c = BG();
+        [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
     }
 }

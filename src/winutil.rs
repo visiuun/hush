@@ -242,14 +242,21 @@ pub fn set_cloaked(h: isize, cloak: bool) {
 }
 
 /// Dark title bar + rounded corners (Windows 11).
-pub fn style_window(h: isize) {
+/// Title bar and border to match the window: `caption` and `border` are 0x00BBGGRR.
+pub fn style_window(h: isize, light: bool, caption: u32, border: u32) {
     use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
     unsafe {
-        let dark: windows::core::BOOL = true.into();
+        let dark: windows::core::BOOL = (!light).into();
         let _ = DwmSetWindowAttribute(hwnd(h), DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, size_of_val(&dark) as u32);
-        let black: u32 = 0x0000_0000;
-        let _ = DwmSetWindowAttribute(hwnd(h), DWMWA_CAPTION_COLOR, &black as *const _ as *const _, 4);
-        let border: u32 = 0x001F_1A1A;
+        let _ = DwmSetWindowAttribute(hwnd(h), DWMWA_CAPTION_COLOR, &caption as *const _ as *const _, 4);
         let _ = DwmSetWindowAttribute(hwnd(h), DWMWA_BORDER_COLOR, &border as *const _ as *const _, 4);
     }
+}
+
+/// Whether Windows is set to light mode for apps.
+pub fn system_light_theme() -> bool {
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
+        .is_ok_and(|v| v != 0)
 }

@@ -58,6 +58,37 @@ struct FanConfig {
     fan_display_name: Option<String>,
     #[serde(default)]
     fan_speed_percentage_overrides: Vec<Override>,
+    /// Hush extension (NBFC ignores it): where to read the fan's real RPM.
+    #[serde(default)]
+    hush_rpm: Option<RpmSource>,
+}
+
+/// `"HushRpm": { "Register": 149, "Divide": 491520 }` → RPM = 491520 / raw (a tach period), or
+/// `"Multiply": 1.0` → RPM = raw × 1.0 (a tach count). `Register` defaults to the fan's
+/// `ReadRegister`, `Words` to the config's `ReadWriteWords`.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RpmSource {
+    #[serde(default)]
+    register: Option<u8>,
+    #[serde(default)]
+    words: Option<bool>,
+    #[serde(default)]
+    divide: Option<f32>,
+    #[serde(default)]
+    multiply: Option<f32>,
+}
+
+impl RpmSource {
+    fn rpm(&self, raw: u16, words: bool) -> f32 {
+        let all_ones = if words { 0xFFFF } else { 0xFF };
+        match (self.divide, self.multiply) {
+            // A stopped fan has no period: the EC reports 0 or all ones.
+            (Some(d), _) => if raw == 0 || raw == all_ones { 0.0 } else { d / raw as f32 },
+            (None, Some(m)) => raw as f32 * m,
+            (None, None) => raw as f32,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -156,13 +187,17 @@ impl Io {
         self.wait(|s| s & IBF == 0)
     }
 
-    /// The OS's own EC driver can interleave with us: retry a couple of times.
     fn read(&self, reg: u8) -> Result<u16, String> {
+        self.read_as(reg, self.words)
+    }
+
+    /// The OS's own EC driver can interleave with us: retry a couple of times.
+    fn read_as(&self, reg: u8, words: bool) -> Result<u16, String> {
         let mut last = Err(String::new());
         for _ in 0..3 {
             last = (|| {
                 let lo = self.read_byte(reg)? as u16;
-                Ok(if self.words { lo | (self.read_byte(reg.wrapping_add(1))? as u16) << 8 } else { lo })
+                Ok(if words { lo | (self.read_byte(reg.wrapping_add(1))? as u16) << 8 } else { lo })
             })();
             if last.is_ok() {
                 break;
@@ -218,6 +253,9 @@ fn parse(text: &str) -> Result<Config, String> {
     let cfg: Config = serde_json::from_value(json).map_err(|e| e.to_string())?;
     if cfg.fan_configurations.is_empty() {
         return Err("no FanConfigurations".into());
+    }
+    if cfg.fan_configurations.iter().filter_map(|f| f.hush_rpm.as_ref()).any(|r| r.divide.is_some_and(|d| d <= 0.0)) {
+        return Err("HushRpm: Divide must be positive".into());
     }
     Ok(cfg)
 }
@@ -352,8 +390,20 @@ impl SuperIo for Ec {
         let mut r = ChipReading::default();
         for f in &self.cfg.fan_configurations {
             let v = self.io.read(f.read_register)?;
-            // EC speed values aren't RPM; the duty is what the config maps them to.
-            r.rpm.push(None);
+            // EC speed values aren't RPM; the duty is what the config maps them to. The real
+            // RPM is only known when the config says where it is (Hush's `HushRpm`).
+            let rpm = match &f.hush_rpm {
+                Some(src) => {
+                    let words = src.words.unwrap_or(self.io.words);
+                    let raw = match src.register {
+                        Some(reg) if reg != f.read_register || words != self.io.words => self.io.read_as(reg, words)?,
+                        _ => v,
+                    };
+                    Some(src.rpm(raw, words))
+                }
+                None => None,
+            };
+            r.rpm.push(rpm);
             r.duty.push(f.to_pct(v));
         }
         Ok(r)
@@ -390,7 +440,14 @@ impl SuperIo for Ec {
         let _g = self.io.lock()?;
         let mut out = String::new();
         for (i, f) in self.cfg.fan_configurations.iter().enumerate() {
-            out += &format!("fan{}: read[{:#04x}]={:?} write[{:#04x}]={:?}\n", i + 1, f.read_register, self.io.read(f.read_register), f.write_register, self.io.read(f.write_register));
+            out += &format!("fan{}: read[{:#04x}]={:?} write[{:#04x}]={:?}", i + 1, f.read_register, self.io.read(f.read_register), f.write_register, self.io.read(f.write_register));
+            if let Some(src) = &f.hush_rpm {
+                let (reg, words) = (src.register.unwrap_or(f.read_register), src.words.unwrap_or(self.io.words));
+                if let Ok(raw) = self.io.read_as(reg, words) {
+                    out += &format!(" rpm[{reg:#04x}]={raw} → {:.0}", src.rpm(raw, words));
+                }
+            }
+            out += "\n";
         }
         Ok(out)
     }
@@ -399,5 +456,30 @@ impl SuperIo for Ec {
 impl Drop for Ec {
     fn drop(&mut self) {
         self.restore_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_hp_envy_config_reads_rpm() {
+        let cfg = parse(include_str!("../../assets/laptops/HP ENVY x360 Convertible 15-eu0xxx.json")).unwrap();
+        assert_eq!(cfg.fan_configurations.len(), 2);
+        let f = &cfg.fan_configurations[0];
+        let src = f.hush_rpm.as_ref().unwrap();
+        // 0x52 is full speed: 5994 RPM, as HP's BIOS WMI reports it.
+        assert_eq!(src.rpm(82, false).round(), 5994.0);
+        assert_eq!(src.rpm(0, false), 0.0);
+        assert_eq!(src.rpm(255, false), 0.0);
+        assert!((f.to_pct(82) - 99.9).abs() < 0.01);
+        assert_eq!(f.to_pct(255), 0.0);
+    }
+
+    #[test]
+    fn rpm_multiply() {
+        let src = RpmSource { register: None, words: None, divide: None, multiply: Some(2.0) };
+        assert_eq!(src.rpm(1200, true), 2400.0);
     }
 }

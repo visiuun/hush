@@ -6,6 +6,9 @@
 //! registers. The whole index is downloaded and matched locally, so the model name never leaves
 //! the machine. A match is only offered, never switched on by itself: `install` (Settings →
 //! Hardware, `hush laptop use`) copies it to the path the EC backend reads.
+//!
+//! Configs that users confirmed working with Hush ship inside it (`assets/laptops`) and are
+//! matched first, offline.
 
 use super::ec;
 use serde::{Deserialize, Serialize};
@@ -17,6 +20,18 @@ const RAW: &str = "https://raw.githubusercontent.com/nbfc-linux/nbfc-linux/main/
 const CONFIGS: &str = "share/nbfc/configs/";
 const ALIASES: &str = "share/nbfc/model_support.json";
 
+/// Configs tested with Hush, by model name (the SMBIOS product name).
+const BUNDLED: &[(&str, &str)] = &[(
+    "HP ENVY x360 Convertible 15-eu0xxx",
+    include_str!("../../assets/laptops/HP ENVY x360 Convertible 15-eu0xxx.json"),
+)];
+
+/// The bundled config for this product, if Hush ships one.
+fn bundled(product: &str) -> Option<(&'static str, &'static str)> {
+    let p = norm(product);
+    BUNDLED.iter().find(|(n, _)| norm(n) == p).copied()
+}
+
 /// The last search, cached in `%ProgramData%\Hush\nbfc-lookup.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Lookup {
@@ -27,6 +42,9 @@ pub struct Lookup {
     pub found: Option<String>,
     /// Why the match can't be used, or why the search failed.
     pub error: Option<String>,
+    /// The match ships with Hush and was tested on this model.
+    #[serde(default)]
+    pub tested: bool,
 }
 
 impl Lookup {
@@ -61,7 +79,9 @@ pub fn cached() -> Option<Lookup> {
 
 /// Whether a search is due for this machine.
 pub fn due() -> bool {
-    cached().is_none_or(|l| l.stale(&ec::system_product()))
+    let product = ec::system_product();
+    // A newer Hush may ship a tested config the last search couldn't know about.
+    cached().is_none_or(|l| l.stale(&product) || (!l.tested && bundled(&product).is_some()))
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
@@ -119,7 +139,14 @@ pub fn search() -> Lookup {
     let product = ec::system_product();
     let mut l = Lookup { product: product.clone(), checked: chrono::Utc::now().timestamp(), ..Default::default() };
     let _ = std::fs::remove_file(candidate_path());
-    match download(&product) {
+    let found = match bundled(&product) {
+        Some((name, text)) => {
+            l.tested = true;
+            Ok(Some((name.to_string(), text.to_string())))
+        }
+        None => download(&product),
+    };
+    match found {
         Ok(Some((name, text))) => {
             match ec::validate(&text) {
                 Ok(_) => {
@@ -169,6 +196,7 @@ pub fn describe(l: &Lookup) -> Result<String, String> {
         return Ok("laptop config in use (hush laptop off to remove it)".into());
     }
     match (&l.found, &l.error) {
+        (Some(n), None) if l.tested => Ok(format!("Hush has a tested config for {n}: Settings → Hardware → Use it, or hush laptop use")),
         (Some(n), None) => Ok(format!("found the config for {n}: Settings → Hardware → Use it, or hush laptop use")),
         (Some(n), Some(e)) => Err(format!("found the config for {n}, but {e}")),
         (None, Some(e)) => Err(format!("search failed: {e}")),
@@ -201,5 +229,14 @@ mod tests {
         assert_eq!(name, "ASUS VivoBook X505ZA_X505ZA");
         ec::validate(&text).unwrap();
         assert!(download("ASUS Zenbook 14 UM3406KA_UM3406KA").unwrap().is_none());
+    }
+
+    #[test]
+    fn bundled_configs_are_valid_and_named_after_their_model() {
+        for (name, text) in BUNDLED {
+            assert_eq!(ec::validate(text).unwrap(), *name);
+        }
+        assert_eq!(bundled("hp envy x360 convertible  15-EU0XXX").map(|b| b.0), Some("HP ENVY x360 Convertible 15-eu0xxx"));
+        assert!(bundled("HP ENVY x360 Convertible 15-ee0xxx").is_none());
     }
 }

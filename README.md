@@ -102,7 +102,7 @@ Pinning a profile from the top bar, the tray or `hush profile <name>` overrides 
 
 **Light.** Native Rust, no runtime, no web view, no telemetry. The daemon idles at a fraction of a percent of CPU and stops rendering entirely while the window is hidden.
 
-**Little things.** OLED-black UI, tray menu with profiles / boost / pause, rename and hide fans and sensors, 1–60 min history graphs, keyboard shortcuts `1`–`4` for the pages. Click the logo.
+**Little things.** OLED-black UI, or light, or following Windows (Settings → General → Theme), tray menu with profiles / boost / pause, rename and hide fans and sensors, 1–60 min history graphs, keyboard shortcuts `1`–`4` for the pages. Click the logo.
 
 ## Using Hush
 
@@ -115,7 +115,7 @@ Pinning a profile from the top bar, the tray or `hush profile <name>` overrides 
 | **Overview** | CPU, GPU and board temperatures, every fan with RPM, duty and mode, temperature and fan history |
 | **Fans & curves** | Pick a fan and a profile, set BIOS / Fixed / Curve, drag the curve, tune smoothing, hysteresis, look-ahead, ramps, zero-RPM; calibrate; rename or hide |
 | **Automation** | Base profile and rules |
-| **Settings** | Startup, tray behaviour, update rate, critical temperature, failsafe duty, history length, hardware status, CLI |
+| **Settings** | Theme, startup, tray behaviour, update rate, critical temperature, failsafe duty, history length, hardware status, CLI |
 
 The top bar always has the profile switcher (*Auto · Silent · Balanced · Performance · Max*), **Boost** (60 s at 100 %) and **Pause** (hand everything to the BIOS). Closing the window keeps Hush running in the tray.
 
@@ -243,16 +243,17 @@ Hush talks to the motherboard's Super I/O chip, the part that actually drives th
 
 Laptop fans are run by the embedded controller (EC), and every vendor wires it differently, so there is no single way in. Hush has two:
 
-> **Status:** ✅ tested on an **ASUS Zenbook 14 (UM3406KA)**. Every other laptop, including other ASUS models (ROG / TUF fan curves) and every other brand through NBFC configs, is **untested and might not work**. If you try it, please [open an issue](https://github.com/visiuun/hush/issues/new/choose) with what happened and `hush status --json`.
+> **Status:** ✅ tested on an **ASUS Zenbook 14 (UM3406KA)** and an **HP ENVY x360 15-eu0xxx** (board 888A, reported in [#1](https://github.com/visiuun/hush/issues/1)). Every other laptop, including other ASUS models (ROG / TUF fan curves) and every other brand through NBFC configs, is **untested and might not work**. If you try it, please [open an issue](https://github.com/visiuun/hush/issues/new/choose) with what happened and `hush status --json`.
 
 | Laptop | How | What you get |
 |---|---|---|
 | **ASUS** (Zenbook, Vivobook, ROG, TUF) | ASUS's own firmware interface (`ATKACPI`, installed with MyASUS / Armoury Crate or Windows Update), nothing to set up | Fan RPM and EC temperatures on every model. Full curves on models with custom fan curves (most ROG / TUF, some Zenbook / Vivobook). Everywhere else (Zenbook 14 UM3406, for one) Hush profiles switch the firmware fan mode: *Silent* → Whisper, *Balanced* → Standard, *Performance* → Performance, and automation rules switch it for you. *Max*, Boost and the critical-temperature failsafe also flip the firmware's force-full-speed switch where it has one. Variable fan speeds aren't reachable on these models: the firmware only exposes them to the BIOS |
+| **HP ENVY x360 Convertible 15-eu0xxx** ✅ | A config that ships with Hush ([`assets/laptops`](assets/laptops)) | Both fans: curves, zero RPM, real RPM and calibration |
 | **Any other laptop** (Acer, HP, Lenovo, Dell, MSI, Clevo, …), untested | A [NoteBook FanControl](https://github.com/nbfc-linux/nbfc-linux/tree/main/share/nbfc/configs) model config | Full control of every fan the config describes |
 
-For the second route Hush finds the config itself. On a laptop where it has no fan speed control, it downloads the [nbfc-linux config index](https://github.com/nbfc-linux/nbfc-linux/tree/main/share/nbfc/configs) (300+ models) once in the background and matches your model locally, so the model name never leaves your machine. Only an exact match counts (the SMBIOS product name, or an entry in nbfc-linux's alias list): a config for a merely similar model writes the wrong EC registers. A match shows up in **Settings → Hardware** with a **Use it** button, and in `hush laptop`. It's never switched on by itself, because these configs are community-made. A search with no match is repeated after a week; `hush laptop find` searches right away.
+For the config routes Hush finds the config itself. On a laptop where it has no fan speed control, it first checks the configs that ship with Hush (tested on that model, matched offline), then downloads the [nbfc-linux config index](https://github.com/nbfc-linux/nbfc-linux/tree/main/share/nbfc/configs) (300+ models) once in the background and matches your model locally, so the model name never leaves your machine. Only an exact match counts (the SMBIOS product name, or an entry in nbfc-linux's alias list): a config for a merely similar model writes the wrong EC registers. A match shows up in **Settings → Hardware** with a **Use it** button, and in `hush laptop`. It's never switched on by itself, because writing the wrong EC registers is risky. A search with no match is repeated after a week; `hush laptop find` searches right away.
 
-You can also pick a config by hand: save it as `%ProgramData%\Hush\laptop.json` and restart Hush. Settings → Hardware shows the model it loaded and warns if the config was made for a different one. EC values aren't RPM, so these fans show duty only and skip calibration. Use a config for your exact model: the wrong one writes the wrong EC registers. Configs that drive fans through ACPI methods or Lua scripts aren't supported.
+You can also pick a config by hand: save it as `%ProgramData%\Hush\laptop.json` and restart Hush. Settings → Hardware shows the model it loaded and warns if the config was made for a different one. EC speed values aren't RPM, so these fans show duty only and skip calibration, unless the config says where the RPM is. Hush reads an extra `HushRpm` field per fan (NBFC ignores it): `{ "Register": 149, "Divide": 491520 }` means RPM = 491520 / value (the register holds the tach period), `{ "Multiply": 1 }` means RPM = value × 1. `Register` defaults to the fan's `ReadRegister`, `Words` to `ReadWriteWords`. Check the numbers against another tool before trusting them. Use a config for your exact model: the wrong one writes the wrong EC registers. Configs that drive fans through ACPI methods or Lua scripts aren't supported.
 
 On exit, pause or crash, laptop fans go back to the firmware the same way desktop headers go back to the BIOS (the original ASUS mode / the config's reset values). Don't run Hush next to another laptop fan tool (Armoury Crate fan control, G-Helper, NBFC, OMEN Gaming Hub, Lenovo Vantage, …).
 
@@ -316,6 +317,7 @@ The C runtime is linked statically (`.cargo/config.toml`), so the binaries run o
 ## Credits
 
 - [PawnIO](https://pawnio.eu) by namazso: the driver and the signed modules in `assets/pawnio` (LGPL-2.1, see `assets/pawnio/COPYING`).
+- [DejikoRU](https://github.com/DejikoRU): the HP ENVY x360 15-eu0xxx config in `assets/laptops`, tested on real hardware.
 - Register maps for the Super I/O chips are based on the research in [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) and the Linux `nct6775`, `nct6683` and `it87` drivers.
 - Built with [egui](https://github.com/emilk/egui), [tray-icon](https://github.com/tauri-apps/tray-icon), [nvml-wrapper](https://github.com/rust-nvml/nvml-wrapper) and [windows-rs](https://github.com/microsoft/windows-rs).
 

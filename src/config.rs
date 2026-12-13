@@ -238,6 +238,17 @@ pub struct Settings {
     pub automation: bool,
     pub notify_stall: bool,
     pub history_minutes: u32,
+    pub theme: Theme,
+}
+
+/// Window colours. `System` follows Windows' app mode (Settings → Personalization → Colors).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+    System,
 }
 
 impl Default for Settings {
@@ -251,6 +262,7 @@ impl Default for Settings {
             automation: true,
             notify_stall: true,
             history_minutes: 30,
+            theme: Theme::Dark,
         }
     }
 }

@@ -92,6 +92,9 @@ pub struct Snapshot {
     /// nbfc-linux config found for this laptop, ready to switch on.
     #[serde(default)]
     pub nbfc_found: Option<String>,
+    /// That config ships with Hush and was tested on this model.
+    #[serde(default)]
+    pub nbfc_tested: bool,
 }
 
 impl Snapshot {
@@ -413,7 +416,8 @@ impl Engine {
         if self.nbfc_job.as_ref().is_some_and(|j| j.is_finished()) {
             if let Some(l) = self.nbfc_job.take().and_then(|j| j.join().ok()) {
                 if let Some(n) = l.usable() {
-                    self.alert(format!("Found an NBFC fan config for {n}: Settings → Hardware → Use it"));
+                    let kind = if l.tested { "a tested fan config" } else { "an NBFC fan config" };
+                    self.alert(format!("Found {kind} for {n}: Settings → Hardware → Use it"));
                 }
                 self.nbfc = Some(l);
             }
@@ -797,6 +801,7 @@ impl Engine {
             backends.push(backend("NBFC", &nbfc::describe(l)));
         }
         let nbfc_found = self.nbfc.as_ref().filter(|_| !hw::ec::config_path().exists()).and_then(|l| l.usable().map(String::from));
+        let nbfc_tested = nbfc_found.is_some() && self.nbfc.as_ref().is_some_and(|l| l.tested);
         let sensors_v: Vec<SensorView> = sensors
             .iter()
             .map(|s| SensorView {
@@ -849,6 +854,7 @@ impl Engine {
             alerts: self.alerts.iter().map(|(_, m)| m.clone()).collect(),
             tick_ms: self.cfg.settings.tick_ms as f32,
             nbfc_found,
+            nbfc_tested,
         };
         *self.sh.snap.write() = Arc::new(snap);
         if let Some(f) = &*self.sh.on_update.lock() {

@@ -67,7 +67,7 @@ pub fn history_chart(ui: &mut Ui, id: &str, hist: &History, series: &[Series], w
     let plot = Rect::from_min_max(rect.min + vec2(38.0, 6.0), rect.max - vec2(8.0, 20.0));
     let p = ui.painter_at(rect);
     let Some(&t_end) = hist.t.back() else {
-        p.text(rect.center(), Align2::CENTER_CENTER, "Collecting data…", reg(12.0), DIM);
+        p.text(rect.center(), Align2::CENTER_CENTER, "Collecting data…", reg(12.0), DIM());
         return;
     };
     let t0 = t_end - window_s;
@@ -101,10 +101,10 @@ pub fn history_chart(ui: &mut Ui, id: &str, hist: &History, series: &[Series], w
     let mut g = (lo / step).ceil() * step;
     while g <= hi {
         let y = y_of(g);
-        p.hline(plot.x_range(), y, Stroke::new(1.0, Color32::from_rgb(18, 18, 22)));
+        p.hline(plot.x_range(), y, Stroke::new(1.0, GRID()));
         // The unit label owns the top-left corner.
         if y - plot.top() > 14.0 {
-            p.text(pos2(plot.left() - 8.0, y), Align2::RIGHT_CENTER, format!("{g:.0}"), mono(10.0), FAINT);
+            p.text(pos2(plot.left() - 8.0, y), Align2::RIGHT_CENTER, format!("{g:.0}"), mono(10.0), FAINT());
         }
         g += step;
     }
@@ -112,12 +112,12 @@ pub fn history_chart(ui: &mut Ui, id: &str, hist: &History, series: &[Series], w
     let mut k = 0.0;
     while k <= window_s {
         let x = x_of(t_end - k);
-        p.vline(x, plot.y_range(), Stroke::new(1.0, Color32::from_rgb(14, 14, 17)));
+        p.vline(x, plot.y_range(), Stroke::new(1.0, GRID_V()));
         let lbl = if k == 0.0 { "now".to_string() } else if k < 60.0 { format!("-{k:.0}s") } else { format!("-{:.0}m", k / 60.0) };
-        p.text(pos2(x, plot.bottom() + 11.0), Align2::CENTER_CENTER, lbl, mono(9.5), FAINT);
+        p.text(pos2(x, plot.bottom() + 11.0), Align2::CENTER_CENTER, lbl, mono(9.5), FAINT());
         k += tick;
     }
-    p.text(pos2(plot.left() - 8.0, plot.top() - 1.0), Align2::RIGHT_TOP, unit, mono(9.5), FAINT);
+    p.text(pos2(plot.left() - 8.0, plot.top() - 1.0), Align2::RIGHT_TOP, unit, mono(9.5), FAINT());
 
     // Lines (decimated to ~1 point per pixel, keeping extremes).
     let n = hist.t.len();
@@ -157,7 +157,7 @@ pub fn history_chart(ui: &mut Ui, id: &str, hist: &History, series: &[Series], w
         let th = t0 + ((hp.x - plot.left()) / plot.width()) as f64 * window_s;
         let idx = hist.t.partition_point(|&t| t < th).min(n - 1);
         let x = x_of(hist.t[idx]);
-        p.vline(x, plot.y_range(), Stroke::new(1.0, BORDER_HI));
+        p.vline(x, plot.y_range(), Stroke::new(1.0, BORDER_HI()));
         let mut lines = Vec::new();
         for s in series {
             if let Some(v) = hist.get(&s.key).and_then(|d| d.get(idx)).filter(|v| v.is_finite()) {
@@ -172,12 +172,12 @@ pub fn history_chart(ui: &mut Ui, id: &str, hist: &History, series: &[Series], w
         let bx = if x + bw + 14.0 < plot.right() { x + 10.0 } else { x - bw - 10.0 };
         let b = Rect::from_min_size(pos2(bx, plot.top() + 4.0), vec2(bw, bh));
         let fp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with(id).with("tip")));
-        fp.rect(b, CornerRadius::same(8), Color32::from_rgba_premultiplied(10, 10, 13, 245), Stroke::new(1.0, BORDER_HI), StrokeKind::Inside);
-        fp.text(b.min + vec2(10.0, 11.0), Align2::LEFT_CENTER, head, mono(10.0), DIM);
+        fp.rect(b, CornerRadius::same(8), TOOLTIP(), Stroke::new(1.0, BORDER_HI()), StrokeKind::Inside);
+        fp.text(b.min + vec2(10.0, 11.0), Align2::LEFT_CENTER, head, mono(10.0), DIM());
         for (i, (c, l)) in lines.iter().enumerate() {
             let y = b.min.y + 28.0 + i as f32 * 17.0;
             fp.circle_filled(pos2(b.min.x + 13.0, y), 3.0, *c);
-            fp.text(pos2(b.min.x + 22.0, y), Align2::LEFT_CENTER, l, reg(11.5), TEXT);
+            fp.text(pos2(b.min.x + 22.0, y), Align2::LEFT_CENTER, l, reg(11.5), TEXT());
         }
     }
 }
@@ -212,19 +212,19 @@ pub fn curve_editor(ui: &mut Ui, id: &str, curve: &mut Curve, live: &Live, calib
     let t_of = |x: f32| (T_MIN + (x - plot.left()) / plot.width() * (T_MAX - T_MIN)).clamp(T_MIN, T_MAX);
     let d_of = |y: f32| ((plot.bottom() - y) / plot.height() * 100.0).clamp(0.0, 100.0);
 
-    p.rect(plot.expand(1.0), CornerRadius::same(6), Color32::from_rgb(4, 4, 6), Stroke::new(1.0, BORDER), StrokeKind::Outside);
+    p.rect(plot.expand(1.0), CornerRadius::same(6), PLOT(), Stroke::new(1.0, BORDER()), StrokeKind::Outside);
     for d in (0..=100).step_by(20) {
         let y = y_of(d as f32);
-        p.hline(plot.x_range(), y, Stroke::new(1.0, Color32::from_rgb(18, 18, 22)));
-        p.text(pos2(plot.left() - 8.0, y), Align2::RIGHT_CENTER, format!("{d}%"), mono(10.0), FAINT);
+        p.hline(plot.x_range(), y, Stroke::new(1.0, GRID()));
+        p.text(pos2(plot.left() - 8.0, y), Align2::RIGHT_CENTER, format!("{d}%"), mono(10.0), FAINT());
     }
     for t in (20..=100).step_by(10) {
         let x = x_of(t as f32);
-        p.vline(x, plot.y_range(), Stroke::new(1.0, Color32::from_rgb(14, 14, 17)));
-        p.text(pos2(x, plot.bottom() + 13.0), Align2::CENTER_CENTER, format!("{t}°"), mono(10.0), FAINT);
+        p.vline(x, plot.y_range(), Stroke::new(1.0, GRID_V()));
+        p.text(pos2(x, plot.bottom() + 13.0), Align2::CENTER_CENTER, format!("{t}°"), mono(10.0), FAINT());
     }
     // Heat zones along the bottom edge.
-    for (a, b, c) in [(20.0, 55.0, BLUE), (55.0, 75.0, ACCENT), (75.0, 87.0, AMBER), (87.0, 100.0, RED)] {
+    for (a, b, c) in [(20.0, 55.0, BLUE()), (55.0, 75.0, ACCENT()), (75.0, 87.0, AMBER()), (87.0, 100.0, RED())] {
         let r = Rect::from_min_max(pos2(x_of(a), plot.bottom() - 2.0), pos2(x_of(b), plot.bottom()));
         p.rect_filled(r, 0.0, c.gamma_multiply(0.5));
     }
@@ -233,17 +233,17 @@ pub fn curve_editor(ui: &mut Ui, id: &str, curve: &mut Curve, live: &Live, calib
     if curve.zero_rpm {
         let r = Rect::from_min_max(pos2(plot.left(), y_of(curve.stop_below)), plot.max);
         p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(96, 165, 250, 10));
-        p.text(pos2(plot.right() - 6.0, y_of(curve.stop_below) - 8.0), Align2::RIGHT_CENTER, "fan stops below", reg(10.0), BLUE.gamma_multiply(0.8));
-        dashed_h(&p, plot, y_of(curve.stop_below), BLUE.gamma_multiply(0.5));
+        p.text(pos2(plot.right() - 6.0, y_of(curve.stop_below) - 8.0), Align2::RIGHT_CENTER, "fan stops below", reg(10.0), BLUE().gamma_multiply(0.8));
+        dashed_h(&p, plot, y_of(curve.stop_below), BLUE().gamma_multiply(0.5));
     } else {
         let floor = curve.min_duty.max(calib.map_or(0.0, |c| c.stop_duty + 3.0));
-        dashed_h(&p, plot, y_of(floor), FAINT);
-        p.text(pos2(plot.right() - 6.0, y_of(floor) - 8.0), Align2::RIGHT_CENTER, format!("floor {floor:.0}%"), reg(10.0), DIM);
+        dashed_h(&p, plot, y_of(floor), FAINT());
+        p.text(pos2(plot.right() - 6.0, y_of(floor) - 8.0), Align2::RIGHT_CENTER, format!("floor {floor:.0}%"), reg(10.0), DIM());
     }
     if let Some(c) = calib.filter(|c| c.stop_duty > 0.0) {
         let y = y_of(c.stop_duty);
-        p.text(pos2(plot.left() + 6.0, y - 8.0), Align2::LEFT_CENTER, format!("stall {:.0}%", c.stop_duty), reg(10.0), RED.gamma_multiply(0.7));
-        dashed_h(&p, plot, y, RED.gamma_multiply(0.35));
+        p.text(pos2(plot.left() + 6.0, y - 8.0), Align2::LEFT_CENTER, format!("stall {:.0}%", c.stop_duty), reg(10.0), RED().gamma_multiply(0.7));
+        dashed_h(&p, plot, y, RED().gamma_multiply(0.35));
     }
 
     // Interaction.
@@ -317,8 +317,8 @@ pub fn curve_editor(ui: &mut Ui, id: &str, curve: &mut Curve, live: &Live, calib
     if let Some(l) = curve.points.last() {
         pts.push(pos2(plot.right(), y_of(l[1])));
     }
-    area(&p, &pts, plot.bottom(), ACCENT, 0.22);
-    p.add(Shape::line(pts, Stroke::new(2.0, ACCENT)));
+    area(&p, &pts, plot.bottom(), ACCENT(), 0.22);
+    p.add(Shape::line(pts, Stroke::new(2.0, ACCENT())));
 
     // Live operating point.
     if let Some(t) = live.temp {
@@ -327,13 +327,13 @@ pub fn curve_editor(ui: &mut Ui, id: &str, curve: &mut Curve, live: &Live, calib
         let d = live.target.unwrap_or(live.duty);
         let pt = pos2(x, y_of(curve.eval(t)));
         let pulse = (ui.input(|i| i.time) as f32 * 2.0).sin() * 0.5 + 0.5;
-        p.circle_filled(pt, 6.0 + pulse * 4.0, ACCENT.gamma_multiply(0.15));
-        p.circle_filled(pt, 4.5, ACCENT);
-        p.circle_filled(pos2(x, y_of(live.duty)), 3.0, Color32::WHITE);
+        p.circle_filled(pt, 6.0 + pulse * 4.0, ACCENT().gamma_multiply(0.15));
+        p.circle_filled(pt, 4.5, ACCENT());
+        p.circle_filled(pos2(x, y_of(live.duty)), 3.0, TEXT());
         let label = format!("{t:.1}°C → {d:.0}%");
         let lx = if x + 120.0 < plot.right() { x + 8.0 } else { x - 8.0 };
         let al = if x + 120.0 < plot.right() { Align2::LEFT_TOP } else { Align2::RIGHT_TOP };
-        p.text(pos2(lx, plot.top() + 6.0), al, label, mono(11.0), TEXT);
+        p.text(pos2(lx, plot.top() + 6.0), al, label, mono(11.0), TEXT());
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
     }
 
@@ -342,13 +342,13 @@ pub fn curve_editor(ui: &mut Ui, id: &str, curve: &mut Curve, live: &Live, calib
     for (i, q) in curve.points.iter().enumerate() {
         let c = pos2(x_of(q[0]), y_of(q[1]));
         let active = dragging == Some(i) || hov_i == Some(i);
-        p.circle_filled(c, if active { 8.0 } else { 6.0 }, Color32::BLACK);
-        p.circle_stroke(c, if active { 7.0 } else { 5.0 }, Stroke::new(2.0, if active { Color32::WHITE } else { ACCENT }));
+        p.circle_filled(c, if active { 8.0 } else { 6.0 }, BG());
+        p.circle_stroke(c, if active { 7.0 } else { 5.0 }, Stroke::new(2.0, if active { TEXT() } else { ACCENT() }));
         if active {
             let txt = format!("{:.0}° · {:.0}%", q[0], q[1]);
             let tr = Rect::from_center_size(c - vec2(0.0, 22.0), vec2(text_w(ui, &txt, mono(11.0)) + 14.0, 20.0));
-            p.rect_filled(tr, CornerRadius::same(5), SEL);
-            p.text(tr.center(), Align2::CENTER_CENTER, txt, mono(11.0), TEXT);
+            p.rect_filled(tr, CornerRadius::same(5), SEL());
+            p.text(tr.center(), Align2::CENTER_CENTER, txt, mono(11.0), TEXT());
         }
     }
     let cursor = if dragging.is_some() {
@@ -381,24 +381,24 @@ pub fn rpm_chart(ui: &mut Ui, c: &Calibration, duty_now: f32, height: f32) {
     let max = (c.max_rpm * 1.1).max(500.0);
     let x_of = |d: f32| plot.left() + d / 100.0 * plot.width();
     let y_of = |r: f32| plot.bottom() - r / max * plot.height();
-    p.hline(plot.x_range(), plot.bottom(), Stroke::new(1.0, BORDER));
-    p.text(pos2(plot.left() - 6.0, y_of(c.max_rpm)), Align2::RIGHT_CENTER, format!("{:.0}", c.max_rpm), mono(9.5), FAINT);
-    p.text(pos2(plot.left() - 6.0, plot.bottom()), Align2::RIGHT_CENTER, "0", mono(9.5), FAINT);
+    p.hline(plot.x_range(), plot.bottom(), Stroke::new(1.0, BORDER()));
+    p.text(pos2(plot.left() - 6.0, y_of(c.max_rpm)), Align2::RIGHT_CENTER, format!("{:.0}", c.max_rpm), mono(9.5), FAINT());
+    p.text(pos2(plot.left() - 6.0, plot.bottom()), Align2::RIGHT_CENTER, "0", mono(9.5), FAINT());
     for d in [0, 25, 50, 75, 100] {
-        p.text(pos2(x_of(d as f32), plot.bottom() + 10.0), Align2::CENTER_CENTER, format!("{d}%"), mono(9.5), FAINT);
+        p.text(pos2(x_of(d as f32), plot.bottom() + 10.0), Align2::CENTER_CENTER, format!("{d}%"), mono(9.5), FAINT());
     }
     let mut t = c.table.clone();
     t.sort_by(|a, b| a[0].total_cmp(&b[0]));
     let pts: Vec<Pos2> = t.iter().map(|q| pos2(x_of(q[0]), y_of(q[1]))).collect();
-    area(&p, &pts, plot.bottom(), VIOLET, 0.2);
-    p.add(Shape::line(pts.clone(), Stroke::new(1.6, VIOLET)));
+    area(&p, &pts, plot.bottom(), VIOLET(), 0.2);
+    p.add(Shape::line(pts.clone(), Stroke::new(1.6, VIOLET())));
     for q in &pts {
-        p.circle_filled(*q, 2.0, VIOLET);
+        p.circle_filled(*q, 2.0, VIOLET());
     }
     let x = x_of(duty_now);
-    p.vline(x, plot.y_range(), Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.4)));
+    p.vline(x, plot.y_range(), Stroke::new(1.0, TEXT().gamma_multiply(0.4)));
     if let Some(r) = c.rpm_at(duty_now) {
-        p.circle_filled(pos2(x, y_of(r)), 3.5, Color32::WHITE);
+        p.circle_filled(pos2(x, y_of(r)), 3.5, TEXT());
     }
 }
 
@@ -415,7 +415,7 @@ pub fn ring(ui: &mut Ui, center: Pos2, radius: f32, pct: f32, color: Color32) {
             center + Vec2::angled(a) * radius
         }).collect()
     };
-    p.add(Shape::line(arc(1.0), Stroke::new(4.0, WELL_HOVER)));
+    p.add(Shape::line(arc(1.0), Stroke::new(4.0, WELL_HOVER())));
     let f = (pct / 100.0).clamp(0.0, 1.0);
     if f > 0.005 {
         p.add(Shape::line(arc(f), Stroke::new(4.0, color)));
