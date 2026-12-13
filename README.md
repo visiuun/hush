@@ -102,6 +102,8 @@ Pinning a profile from the top bar, the tray or `hush profile <name>` overrides 
 
 **Light.** Native Rust, no runtime, no web view, no telemetry. The daemon idles at a fraction of a percent of CPU and stops rendering entirely while the window is hidden.
 
+**Updates itself.** Hush asks GitHub for a newer release when it starts and once a day, and shows a banner when there is one. *Update now* downloads the new `hush-app.exe` and `hush.exe`, checks them against the SHA-256 GitHub publishes, swaps them in and restarts Hush (the fans go to the BIOS for those few seconds). Nothing installs without that click, and the check can be turned off in Settings → Updates. From a terminal: `hush update --check`, `hush update`.
+
 **Little things.** OLED-black UI, or light, or following Windows (Settings → General → Theme), tray menu with profiles / boost / pause, rename and hide fans and sensors, 1–60 min history graphs, keyboard shortcuts `1`–`4` for the pages. Click the logo.
 
 ## Using Hush
@@ -115,7 +117,7 @@ Pinning a profile from the top bar, the tray or `hush profile <name>` overrides 
 | **Overview** | CPU, GPU and board temperatures, every fan with RPM, duty and mode, temperature and fan history |
 | **Fans & curves** | Pick a fan and a profile, set BIOS / Fixed / Curve, drag the curve, tune smoothing, hysteresis, look-ahead, ramps, zero-RPM; calibrate; rename or hide |
 | **Automation** | Base profile and rules |
-| **Settings** | Theme, startup, tray behaviour, update rate, critical temperature, failsafe duty, history length, hardware status, CLI |
+| **Settings** | Theme, updates, startup, tray behaviour, update rate, critical temperature, failsafe duty, history length, hardware status, CLI |
 
 The top bar always has the profile switcher (*Auto · Silent · Balanced · Performance · Max*), **Boost** (60 s at 100 %) and **Pause** (hand everything to the BIOS). Closing the window keeps Hush running in the tray.
 
@@ -139,6 +141,7 @@ hush calibrate all|fan2      measure fans (--cancel to stop)
 hush automation on|off       rules on or off
 hush startup on|off          start at logon (elevated task, no UAC prompt)
 hush laptop [find|use|off]   nbfc-linux laptop fan config: status, search again, switch on, remove
+hush update [--check]        install the latest release from GitHub (--check only looks)
 hush start                   start in the tray
 hush show [page]             open the window (overview, fans, automation, settings)
 hush quit                    exit; every fan returns to BIOS control
@@ -165,6 +168,7 @@ Anything that can open a named pipe can drive Hush: send one JSON line to `\\.\p
 {"cmd":"calibrate","fans":["all"]}
 {"cmd":"show","page":"fans"}
 {"cmd":"laptop","action":"use"}
+{"cmd":"update","install":false}
 {"cmd":"quit"}
 ```
 

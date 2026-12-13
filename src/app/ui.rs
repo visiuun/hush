@@ -6,6 +6,7 @@ use super::widgets::*;
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2, vec2};
 use hushcore::config::{Config, Curve, FanMode, Mix, Preset, Profile, Rule, Theme, Trigger};
 use hushcore::engine::{Cmd, Shared, Snapshot};
+use hushcore::update::{self, State as UpdateState};
 use hushcore::winutil;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -69,6 +70,8 @@ pub struct App {
     /// The palette in use (light?) and when Windows' app mode was last read.
     light: bool,
     theme_checked: Instant,
+    /// "Later" on the update banner, until the next release turns up.
+    update_snoozed: Option<String>,
 }
 
 impl App {
@@ -117,6 +120,7 @@ impl App {
             spin: (0.0, 0.0),
             light,
             theme_checked: Instant::now(),
+            update_snoozed: None,
         }
     }
 
@@ -1046,6 +1050,47 @@ impl App {
             }
             ui.label(RichText::new("Driver: PawnIO (signed, sandboxed modules) · GPU fans are never touched, the graphics driver keeps them.").font(reg(11.5)).color(FAINT()));
         });
+        card(ui, "Updates", |ui| {
+            row(ui, "Check for updates", "Asks GitHub for the latest release when Hush starts and once a day. Nothing installs until you click Update", 44.0, |ui| {
+                let mut v = st.auto_update;
+                if toggle(ui, &mut v).changed() {
+                    self.sh.edit_config(|c| c.settings.auto_update = v);
+                }
+            });
+            let current = update::current_version();
+            let state = update::state();
+            let (text, btn) = match &state {
+                UpdateState::Idle => (format!("You have Hush {current}."), Some("Check now")),
+                UpdateState::Checking => ("Asking GitHub for the latest release…".to_string(), None),
+                UpdateState::UpToDate => (format!("Hush {current} is the latest release."), Some("Check again")),
+                UpdateState::Available { version } => (format!("Hush {version} is available (you have {current})."), Some("Update now")),
+                UpdateState::Downloading { version, progress } => (format!("Downloading Hush {version}… {:.0} %", progress * 100.0), None),
+                UpdateState::Ready { version } => (format!("Starting Hush {version}…"), None),
+                UpdateState::Failed { error } => (format!("Update failed: {error}"), Some("Try again")),
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(text).font(reg(12.5)).color(if matches!(state, UpdateState::Failed { .. }) { AMBER() } else { MUTED() }));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| match btn {
+                    Some(b) => {
+                        let available = matches!(state, UpdateState::Available { .. });
+                        if button(ui, "", b, if available { Kind::Primary } else { Kind::Secondary }, None, 28.0).clicked() {
+                            let ctx = ui.ctx().clone();
+                            if available {
+                                self.start_update(&ctx);
+                            } else {
+                                update::check_async(true, move || ctx.request_repaint());
+                            }
+                        }
+                        if button(ui, "", "Release notes", Kind::Ghost, None, 28.0).clicked() {
+                            let _ = std::process::Command::new("explorer.exe").arg(update::RELEASES_PAGE).spawn();
+                        }
+                    }
+                    None => {
+                        ui.add(egui::Spinner::new().color(ACCENT()));
+                    }
+                });
+            });
+        });
         card(ui, "Command line", |ui| {
             let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.display().to_string())).unwrap_or_default();
             let in_path = std::env::var("PATH").unwrap_or_default().split(';').any(|p| p.trim_end_matches('\\').eq_ignore_ascii_case(dir.trim_end_matches('\\')));
@@ -1272,6 +1317,66 @@ fn style_titlebar(h: isize) {
 }
 
 impl App {
+    /// Checks GitHub at start and once a day; restarts into an update once it's swapped in.
+    fn step_update(&mut self, ctx: &egui::Context) {
+        if self.sh.config.read().settings.auto_update && update::auto_allowed() && update::due(Duration::from_secs(24 * 3600)) {
+            let c = ctx.clone();
+            update::check_async(false, move || c.request_repaint());
+        }
+        if let Some(exe) = update::take_ready() {
+            let tray = !self.visible.load(Ordering::Relaxed);
+            match update::relaunch(&exe, tray) {
+                Ok(()) => self.quit(ctx),
+                Err(e) => self.toast(format!("Update installed, but Hush couldn't restart ({e}). Restart it by hand.")),
+            }
+        }
+    }
+
+    fn start_update(&mut self, ctx: &egui::Context) {
+        let c = ctx.clone();
+        if let Err(e) = update::install_async(move || c.request_repaint()) {
+            self.toast(e);
+        }
+    }
+
+    /// Shown above every page while an update is available or downloading.
+    fn update_banner(&mut self, ui: &mut Ui) {
+        let current = update::current_version();
+        let (text, action) = match update::state() {
+            UpdateState::Available { version } if self.update_snoozed.as_deref() != Some(version.as_str()) => {
+                (format!("Hush {version} is available (you have {current}). Updating takes a few seconds and keeps your settings; fans go to the BIOS while Hush restarts."), Some(version))
+            }
+            UpdateState::Downloading { version, progress } => (format!("Downloading Hush {version}… {:.0} %  ·  Hush restarts by itself when it's done.", progress * 100.0), None),
+            UpdateState::Ready { version } => (format!("Starting Hush {version}…"), None),
+            _ => return,
+        };
+        egui::Frame::new()
+            .fill(ACCENT().gamma_multiply(0.08))
+            .stroke(Stroke::new(1.0, ACCENT().gamma_multiply(0.35)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(I_CHEVRON_D).font(icon(13.0)).color(ACCENT()));
+                    ui.label(RichText::new(text).font(reg(12.5)).color(TEXT()));
+                    if let Some(version) = action {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(ui, "", "Later", Kind::Ghost, None, 28.0).clicked() {
+                                self.update_snoozed = Some(version);
+                            }
+                            if button(ui, "", "Update now", Kind::Primary, None, 28.0).clicked() {
+                                let ctx = ui.ctx().clone();
+                                self.start_update(&ctx);
+                            }
+                        });
+                    } else {
+                        ui.add(egui::Spinner::new().color(ACCENT()));
+                    }
+                });
+            });
+    }
+
     /// Follows the Theme setting, and Windows' app mode when it's `System` (read every 2 s).
     fn sync_theme(&mut self, ctx: &egui::Context) {
         let theme = self.sh.config.read().settings.theme;
@@ -1295,6 +1400,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_theme(ctx);
+        self.step_update(ctx);
         if self.pending_hide > 0 {
             self.pending_hide -= 1;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -1384,6 +1490,7 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_width(ui.available_width() - 8.0);
                 ui.spacing_mut().item_spacing.y = 12.0;
+                self.update_banner(ui);
                 match self.page {
                     Page::Overview => self.overview(ui, &snap, &cfg),
                     Page::Fans => self.fans_page(ui, &snap, &cfg),

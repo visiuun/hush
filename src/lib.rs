@@ -6,6 +6,7 @@ pub mod config;
 pub mod engine;
 pub mod hw;
 pub mod ipc;
+pub mod update;
 pub mod winutil;
 
 /// Appends a timestamped line to `%APPDATA%\Hush\hush.log` (kept under ~256 KB).

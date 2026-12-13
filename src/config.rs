@@ -239,6 +239,8 @@ pub struct Settings {
     pub notify_stall: bool,
     pub history_minutes: u32,
     pub theme: Theme,
+    /// Ask GitHub for a newer release at start and once a day. Nothing installs without a click.
+    pub auto_update: bool,
 }
 
 /// Window colours. `System` follows Windows' app mode (Settings → Personalization → Colors).
@@ -263,6 +265,7 @@ impl Default for Settings {
             notify_stall: true,
             history_minutes: 30,
             theme: Theme::Dark,
+            auto_update: true,
         }
     }
 }

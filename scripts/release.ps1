@@ -31,6 +31,9 @@ if (-not (Test-Path $pawn)) {
     Invoke-WebRequest 'https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe' -OutFile $pawn
 }
 
+# The programs themselves, uploaded next to the installer: the self-updater downloads these.
+Copy-Item 'target\release\hush-app.exe', 'target\release\hush.exe' $dist -Force
+
 # Portable zip.
 $stage = Join-Path $dist 'Hush'
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
@@ -52,6 +55,7 @@ if (-not $iscc) { throw 'Inno Setup 6 not found (winget install JRSoftware.InnoS
 & $iscc "/DAppVersion=$version" "/DIconFile=$dist\hush.ico" 'installer\hush.iss'
 if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
 
-Get-ChildItem $dist -File | Where-Object { $_.Name -like 'Hush-*' } | ForEach-Object {
+# Upload all four to the GitHub release: Hush-Setup-x.y.z.exe, Hush-x.y.z-portable.zip, hush-app.exe, hush.exe.
+Get-ChildItem $dist -File | Where-Object { $_.Name -like "Hush-*$version*" -or $_.Name -in 'hush-app.exe', 'hush.exe' } | ForEach-Object {
     '{0,-36} {1,8:N0} KB  {2}' -f $_.Name, ($_.Length / 1KB), (Get-FileHash $_.FullName -Algorithm SHA256).Hash
 }

@@ -21,6 +21,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
     let tray_only = has("--tray");
+    // Started by the old copy after a self-update: it is still handing the fans back.
+    let updated = has(hushcore::update::RESTART_FLAG);
 
     // `hush startup on|off` from a non-elevated shell lands here elevated.
     if has("--startup-on") || has("--startup-off") {
@@ -33,7 +35,7 @@ fn main() {
     }
 
     // Already running → just surface it.
-    if ipc::call(&Request::Ping).is_ok() {
+    if !updated && ipc::call(&Request::Ping).is_ok() {
         if !tray_only {
             let _ = ipc::call(&Request::Show { page: None });
         }
@@ -58,7 +60,20 @@ fn main() {
         return;
     }
 
-    let Some(_instance) = winutil::SingleInstance::acquire() else { return };
+    let _instance = {
+        let t0 = Instant::now();
+        loop {
+            match winutil::SingleInstance::acquire() {
+                Some(i) => break i,
+                None if updated && t0.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(200)),
+                None => return,
+            }
+        }
+    };
+    hushcore::update::cleanup();
+    if updated {
+        hushcore::log(format!("started Hush {} after an update", hushcore::update::current_version()));
+    }
 
     // First launch: get the driver and register the logon task, so there is nothing to set up.
     // (The installer asks about the startup task itself.)

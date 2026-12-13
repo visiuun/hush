@@ -56,6 +56,11 @@ enum Command {
     Show { page: Option<String> },
     /// Laptop fan config from nbfc-linux: show it, `find` it again, `use` the one found, or turn it `off`
     Laptop { action: Option<LaptopAction> },
+    /// Check GitHub for a newer Hush and install it (`--check` only looks)
+    Update {
+        #[arg(long)]
+        check: bool,
+    },
     /// Exit Hush; every fan returns to BIOS control
     Quit,
     /// Send a raw JSON request (see docs) and print the JSON reply
@@ -327,6 +332,11 @@ fn main() {
             ensure_running();
             allow_foreground();
             say(Request::Show { page })
+        }
+        Command::Update { check } => {
+            // The elevated app does the update (it can write where Hush is installed).
+            ensure_running();
+            say(Request::Update { install: !check })
         }
         Command::Quit => match ipc::call(&Request::Quit) {
             Ok(r) => println!("{GREEN}✓{RESET} {}", r.message),

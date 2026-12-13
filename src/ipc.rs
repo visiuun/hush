@@ -6,6 +6,7 @@
 //! {"cmd":"set","fan":"fan2","mode":{"kind":"fixed","duty":60}}
 //! {"cmd":"reset","fan":null}
 //! {"cmd":"boost","seconds":30}
+//! {"cmd":"update","install":false}          check GitHub; install:true downloads and restarts
 //! ```
 
 use crate::config::FanMode;
@@ -45,6 +46,11 @@ pub enum Request {
     },
     /// nbfc-linux laptop config: `status`, `find` (search again), `use` (switch on the found one), `off`.
     Laptop { action: String },
+    /// Self-update: `install: false` only checks.
+    Update {
+        #[serde(default)]
+        install: bool,
+    },
     Quit,
 }
 
@@ -195,6 +201,29 @@ pub fn handle(sh: &Arc<Shared>, hooks: &Hooks, req: Request) -> Response {
                 }
             }
         },
+        Request::Update { install } => {
+            use crate::update::{self, State};
+            let current = update::current_version();
+            let state = match update::state() {
+                s @ (State::Downloading { .. } | State::Ready { .. }) => s,
+                _ => update::check_now(true),
+            };
+            let data = serde_json::json!({ "current": current, "update": state });
+            let msg = match (&state, install) {
+                (State::Available { version }, false) => Ok(format!("Hush {version} is available (you have {current}); hush update installs it")),
+                (State::Available { .. }, true) => update::install_async(|| {})
+                    .map(|v| format!("Downloading Hush {v}. Hush restarts by itself when it's done; fans go to the BIOS for a few seconds")),
+                (State::Downloading { version, progress }, _) => Ok(format!("Downloading Hush {version}… {:.0} %", progress * 100.0)),
+                (State::Ready { version }, _) => Ok(format!("Hush {version} is installed and restarting")),
+                (State::UpToDate, _) => Ok(format!("Hush {current} is the latest release")),
+                (State::Failed { error }, _) => Err(format!("update check failed: {error}")),
+                _ => Err("update check failed".to_string()),
+            };
+            match msg {
+                Ok(m) => Response { ok: true, message: m, data: Some(data) },
+                Err(e) => Response { ok: false, message: e, data: Some(data) },
+            }
+        }
         Request::Quit => {
             (hooks.quit)();
             Response::ok("Hush is exiting — fans returned to BIOS control")
@@ -273,6 +302,8 @@ pub fn call(req: &Request) -> Result<Response, String> {
             Ok(f) => break f,
             // All instances busy (231) or between instances (2 briefly) → retry.
             Err(e) if e.raw_os_error() == Some(231) && t0.elapsed().as_secs_f32() < 3.0 => std::thread::sleep(std::time::Duration::from_millis(15)),
+            // Between two pipe instances the name briefly doesn't exist: only a lasting miss means not running.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && t0.elapsed().as_secs_f32() < 0.3 => std::thread::sleep(std::time::Duration::from_millis(15)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("Hush is not running".into()),
             Err(e) => return Err(format!("cannot reach Hush: {e}")),
         }
