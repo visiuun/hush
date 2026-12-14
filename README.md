@@ -245,21 +245,28 @@ Hush talks to the motherboard's Super I/O chip, the part that actually drives th
 
 ### Laptops
 
-Laptop fans are run by the embedded controller (EC), and every vendor wires it differently, so there is no single way in. Hush has two:
+Laptop and mini PC fans often use an embedded controller (EC). Hush can control them through a model-specific EC config or a supported firmware interface.
 
 > **Status:** ✅ tested on an **ASUS Zenbook 14 (UM3406KA)** and an **HP ENVY x360 15-eu0xxx** (board 888A, reported in [#1](https://github.com/visiuun/hush/issues/1)). Every other laptop, including other ASUS models (ROG / TUF fan curves) and every other brand through NBFC configs, is **untested and might not work**. If you try it, please [open an issue](https://github.com/visiuun/hush/issues/new/choose) with what happened and `hush status --json`.
 
-| Laptop | How | What you get |
+| Model | How | What you get |
 |---|---|---|
 | **ASUS** (Zenbook, Vivobook, ROG, TUF) | ASUS's own firmware interface (`ATKACPI`, installed with MyASUS / Armoury Crate or Windows Update), nothing to set up | Fan RPM and EC temperatures on every model. Full curves on models with custom fan curves (most ROG / TUF, some Zenbook / Vivobook). Everywhere else (Zenbook 14 UM3406, for one) Hush profiles switch the firmware fan mode: *Silent* → Whisper, *Balanced* → Standard, *Performance* → Performance, and automation rules switch it for you. *Max*, Boost and the critical-temperature failsafe also flip the firmware's force-full-speed switch where it has one. Variable fan speeds aren't reachable on these models: the firmware only exposes them to the BIOS |
 | **HP ENVY x360 Convertible 15-eu0xxx** ✅ | A config that ships with Hush ([`assets/laptops`](assets/laptops)) | Both fans: curves, zero RPM, real RPM and calibration |
+| **CHUWI AuBox mini PC, Ryzen 7 8745HS** | [Bundled EC config](assets/laptops/CHUWI%20AuBox%208745HS.json) or experimental IP3 WMI | One CPU fan. [DejikoRU tested](https://github.com/visiuun/hush/issues/2) fixed duty, stop, restart and BIOS handoff on BIOS 1.13 |
 | **Any other laptop** (Acer, HP, Lenovo, Dell, MSI, Clevo, …), untested | A [NoteBook FanControl](https://github.com/nbfc-linux/nbfc-linux/tree/main/share/nbfc/configs) model config | Full control of every fan the config describes |
 
 For the config routes Hush finds the config itself. On a laptop where it has no fan speed control, it first checks the configs that ship with Hush (tested on that model, matched offline), then downloads the [nbfc-linux config index](https://github.com/nbfc-linux/nbfc-linux/tree/main/share/nbfc/configs) (300+ models) once in the background and matches your model locally, so the model name never leaves your machine. Only an exact match counts (the SMBIOS product name, or an entry in nbfc-linux's alias list): a config for a merely similar model writes the wrong EC registers. A match shows up in **Settings → Hardware** with a **Use it** button, and in `hush laptop`. It's never switched on by itself, because writing the wrong EC registers is risky. A search with no match is repeated after a week; `hush laptop find` searches right away.
 
 You can also pick a config by hand: save it as `%ProgramData%\Hush\laptop.json` and restart Hush. Settings → Hardware shows the model it loaded and warns if the config was made for a different one. EC speed values aren't RPM, so these fans show duty only and skip calibration, unless the config says where the RPM is. Hush reads an extra `HushRpm` field per fan (NBFC ignores it): `{ "Register": 149, "Divide": 491520 }` means RPM = 491520 / value (the register holds the tach period), `{ "Multiply": 1 }` means RPM = value × 1. `Register` defaults to the fan's `ReadRegister`, `Words` to `ReadWriteWords`. Check the numbers against another tool before trusting them. Use a config for your exact model: the wrong one writes the wrong EC registers. Configs that drive fans through ACPI methods or Lua scripts aren't supported.
 
-On exit, pause or crash, laptop fans go back to the firmware the same way desktop headers go back to the BIOS (the original ASUS mode / the config's reset values). Don't run Hush next to another laptop fan tool (Armoury Crate fan control, G-Helper, NBFC, OMEN Gaming Hub, Lenovo Vantage, …).
+**16-bit RPM.** For a tachometer with the high byte first, use `"HushRpm": { "Register": 53, "Words": true, "BigEndian": true, "Multiply": 1 }`. Hush reads the two consecutive bytes in that order, so `10 8F` in hex gives 4,239 RPM. Words default to little-endian. This setting only affects the RPM reading. Fan commands and reset values keep their original width and byte order.
+
+**CHUWI AuBox 8745HS.** Hush checks the manufacturer, product and processor offline even without a battery. Choose **Settings → Hardware → Use it** for EC control. If you already use the config from issue #2, Hush leaves it alone. To enable full RPM readings, quit Hush, replace the existing `HushRpm` block with the one above and restart. The original config measured only the high byte. The full reading still needs confirmation on hardware. The EC percentage estimates relative fan speed. The reporter saw brief spikes at 5% and near stop, with 7% the lowest verified stable nonzero setting. The full 0–100% range remains available.
+
+To try **experimental IP3 WMI** on that AuBox, quit Hush, set the top-level `"HushBackend": "IP3"` in the AuBox `laptop.json` and restart. Set it back to `"EC"` to revert. IP3 uses the firmware's `PowerSwitchInterface` for fan 1 and CPU temperature, with no direct EC fallback. RPM comes from the firmware. Duty shows the last accepted command, or zero while the BIOS is in charge. The reporter tested the firmware methods independently. Hush's integration still needs a hardware test.
+
+On exit or pause, Hush asks the firmware to resume fan control. After an interrupted run, Hush attempts to restore control at the next start. Don't run Hush next to another laptop fan tool (Armoury Crate fan control, G-Helper, NBFC, OMEN Gaming Hub, Lenovo Vantage, …).
 
 Not supported: prebuilt OEM desktops (Dell, HP, Lenovo) with a proprietary fan controller, and laptops that are neither ASUS nor covered by an NBFC config. On some recent Gigabyte boards the second ITE chip is supervised by a Gigabyte EC that can override manual control on its headers.
 
@@ -321,7 +328,7 @@ The C runtime is linked statically (`.cargo/config.toml`), so the binaries run o
 ## Credits
 
 - [PawnIO](https://pawnio.eu) by namazso: the driver and the signed modules in `assets/pawnio` (LGPL-2.1, see `assets/pawnio/COPYING`).
-- [DejikoRU](https://github.com/DejikoRU): the HP ENVY x360 15-eu0xxx config in `assets/laptops`, tested on real hardware.
+- [DejikoRU](https://github.com/DejikoRU) contributed and tested the HP ENVY x360 15-eu0xxx and CHUWI AuBox 8745HS configs and documented the AuBox IP3 firmware interface.
 - Register maps for the Super I/O chips are based on the research in [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) and the Linux `nct6775`, `nct6683` and `it87` drivers.
 - Built with [egui](https://github.com/emilk/egui), [tray-icon](https://github.com/tauri-apps/tray-icon), [nvml-wrapper](https://github.com/rust-nvml/nvml-wrapper) and [windows-rs](https://github.com/microsoft/windows-rs).
 

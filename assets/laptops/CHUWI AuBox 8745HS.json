@@ -1,0 +1,27 @@
+{
+  "NotebookModel": "AuBox",
+  "Author": "DejikoRU",
+  "Comment": "CHUWI AuBox Ryzen 7 8745HS, BIOS 1.13, ITE IT5570. Single CPU fan, nominal 4250 RPM. EC control tested at 0%, 7%, 25%, 50%, 75% and 100%. The full tachometer word at 0x35-0x36 still needs hardware confirmation.",
+  "HushBackend": "EC",
+  "ReadWriteWords": false,
+  "FanConfigurations": [
+    {
+      "ReadRegister": 53,
+      "WriteRegister": 51,
+      "MinSpeedValue": 128,
+      "MaxSpeedValue": 228,
+      "IndependentReadMinMaxValues": true,
+      "MinSpeedValueRead": 0,
+      "MaxSpeedValueRead": 16,
+      "ResetRequired": true,
+      "FanSpeedResetValue": 229,
+      "FanDisplayName": "CPU Fan",
+      "HushRpm": {
+        "Register": 53,
+        "Words": true,
+        "BigEndian": true,
+        "Multiply": 1
+      }
+    }
+  ]
+}

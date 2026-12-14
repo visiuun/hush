@@ -55,6 +55,7 @@ windows = { version = "0.62.2", features = [
     "Wdk_Graphics_Direct3D",
 ] }
 sha2 = "0.11.3"
+wmi = { version = "0.18.4", default-features = false }
 
 [lints.clippy]
 collapsible_if = "allow"

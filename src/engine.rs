@@ -429,7 +429,7 @@ impl Engine {
         self.nbfc_asked = true;
         let laptop = crate::winutil::has_battery() || !self.builtin.is_empty();
         let no_control = fans.iter().all(|f| !f.controllable);
-        if laptop && no_control && !hw::ec::config_path().exists() && nbfc::due() {
+        if no_control && !hw::ec::config_path().exists() && nbfc::due(laptop) {
             self.start_nbfc_search();
         }
     }

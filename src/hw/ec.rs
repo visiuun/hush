@@ -29,12 +29,22 @@ pub fn config_path() -> PathBuf {
 #[serde(rename_all = "PascalCase")]
 struct Config {
     #[serde(default)]
+    hush_backend: Backend,
+    #[serde(default)]
     notebook_model: String,
     #[serde(default)]
     read_write_words: bool,
     fan_configurations: Vec<FanConfig>,
     #[serde(default)]
     register_write_configurations: Vec<RegisterWrite>,
+}
+
+#[derive(Deserialize, Default, PartialEq)]
+#[serde(rename_all = "UPPERCASE")]
+enum Backend {
+    #[default]
+    Ec,
+    Ip3,
 }
 
 #[derive(Deserialize)]
@@ -65,7 +75,7 @@ struct FanConfig {
 
 /// `"HushRpm": { "Register": 149, "Divide": 491520 }` → RPM = 491520 / raw (a tach period), or
 /// `"Multiply": 1.0` → RPM = raw × 1.0 (a tach count). `Register` defaults to the fan's
-/// `ReadRegister`, `Words` to the config's `ReadWriteWords`.
+/// `ReadRegister`, `Words` to the config's `ReadWriteWords`. Only RPM words honor `BigEndian`.
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RpmSource {
@@ -74,6 +84,8 @@ struct RpmSource {
     #[serde(default)]
     words: Option<bool>,
     #[serde(default)]
+    big_endian: bool,
+    #[serde(default)]
     divide: Option<f32>,
     #[serde(default)]
     multiply: Option<f32>,
@@ -81,6 +93,8 @@ struct RpmSource {
 
 impl RpmSource {
     fn rpm(&self, raw: u16, words: bool) -> f32 {
+        // Io::read_as always assembles the first byte into the low half.
+        let raw = if words && self.big_endian { raw.swap_bytes() } else { raw };
         let all_ones = if words { 0xFFFF } else { 0xFF };
         match (self.divide, self.multiply) {
             // A stopped fan has no period: the EC reports 0 or all ones.
@@ -264,6 +278,10 @@ pub fn probe(driver: bool) -> Result<Option<Box<dyn SuperIo>>, String> {
     let path = config_path();
     let Ok(text) = std::fs::read_to_string(&path) else { return Ok(None) };
     let cfg = parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Select one controller before opening PawnIO or touching any EC registers.
+    if cfg.hush_backend == Backend::Ip3 {
+        return super::ip3::probe().map(Some);
+    }
     if !driver {
         return Err("laptop EC config found, but the PawnIO driver is not installed".into());
     }
@@ -297,6 +315,20 @@ pub fn system_product() -> String {
 }
 
 impl FanConfig {
+    /// Read a shared speed/tach register once, even if only the tach uses both bytes.
+    fn sample(&self, words: bool, read: impl Fn(u8, bool) -> Result<u16, String>) -> Result<(f32, Option<f32>), String> {
+        let Some(src) = &self.hush_rpm else {
+            return Ok((self.to_pct(read(self.read_register, words)?), None));
+        };
+        let reg = src.register.unwrap_or(self.read_register);
+        let rpm_words = src.words.unwrap_or(words);
+        let shared = reg == self.read_register;
+        let speed = read(self.read_register, words || (shared && rpm_words))?;
+        let raw = if shared { speed } else { read(reg, rpm_words)? };
+        let duty = self.to_pct(if words { speed } else { speed & 0xff });
+        Ok((duty, Some(src.rpm(if rpm_words { raw } else { raw & 0xff }, rpm_words))))
+    }
+
     fn to_value(&self, pct: f32) -> u16 {
         if let Some(o) = self.fan_speed_percentage_overrides.iter().find(|o| o.target_operation != Target::Read && (o.fan_speed_percentage - pct).abs() < 0.5) {
             return o.fan_speed_value;
@@ -389,22 +421,9 @@ impl SuperIo for Ec {
         let _g = self.io.lock()?;
         let mut r = ChipReading::default();
         for f in &self.cfg.fan_configurations {
-            let v = self.io.read(f.read_register)?;
-            // EC speed values aren't RPM; the duty is what the config maps them to. The real
-            // RPM is only known when the config says where it is (Hush's `HushRpm`).
-            let rpm = match &f.hush_rpm {
-                Some(src) => {
-                    let words = src.words.unwrap_or(self.io.words);
-                    let raw = match src.register {
-                        Some(reg) if reg != f.read_register || words != self.io.words => self.io.read_as(reg, words)?,
-                        _ => v,
-                    };
-                    Some(src.rpm(raw, words))
-                }
-                None => None,
-            };
+            let (duty, rpm) = f.sample(self.io.words, |reg, words| self.io.read_as(reg, words))?;
             r.rpm.push(rpm);
-            r.duty.push(f.to_pct(v));
+            r.duty.push(duty);
         }
         Ok(r)
     }
@@ -479,7 +498,50 @@ mod tests {
 
     #[test]
     fn rpm_multiply() {
-        let src = RpmSource { register: None, words: None, divide: None, multiply: Some(2.0) };
+        let src: RpmSource = serde_json::from_str(r#"{"Multiply":2}"#).unwrap();
         assert_eq!(src.rpm(1200, true), 2400.0);
+    }
+
+    #[test]
+    fn aubox_byte_control_and_word_tach() {
+        let cfg = parse(include_str!("../../assets/laptops/CHUWI AuBox 8745HS.json")).unwrap();
+        assert!(cfg.hush_backend == Backend::Ec);
+        assert!(!cfg.read_write_words);
+        assert_eq!(cfg.fan_configurations.len(), 1);
+        let f = &cfg.fan_configurations[0];
+        assert_eq!(f.write_register, 0x33);
+        for pct in [0, 7, 25, 50, 75, 100] {
+            assert_eq!(f.to_value(pct as f32), 128 + pct);
+        }
+        assert!(f.reset_required);
+        assert_eq!(f.fan_speed_reset_value, 0xe5);
+        let sample = |bytes| f.sample(false, |reg, words| {
+            assert_eq!((reg, words), (0x35, true));
+            Ok(u16::from_le_bytes(bytes))
+        }).unwrap();
+        assert_eq!(sample([0x10, 0x8f]), (100.0, Some(4239.0)));
+        assert_eq!(sample([0x07, 0x01]), (43.75, Some(1793.0)));
+        assert_eq!(sample([0, 0]), (0.0, Some(0.0)));
+    }
+
+    #[test]
+    fn rpm_byte_order_only_affects_words_and_precedes_scaling() {
+        let src: RpmSource = serde_json::from_str(r#"{"BigEndian":true,"Divide":1000}"#).unwrap();
+        assert_eq!(src.rpm(0x0200, true), 500.0);
+        assert_eq!(src.rpm(2, false), 500.0);
+        assert_eq!(src.rpm(0xffff, true), 0.0);
+    }
+
+    #[test]
+    fn rpm_can_override_width_without_repeating_read_register() {
+        let mut cfg = parse(include_str!("../../assets/laptops/CHUWI AuBox 8745HS.json")).unwrap();
+        let f = &mut cfg.fan_configurations[0];
+        f.hush_rpm = Some(serde_json::from_str(r#"{"Words":true,"BigEndian":true}"#).unwrap());
+        assert_eq!(f.sample(false, |_, words| {
+            assert!(words);
+            Ok(0x8f10)
+        }).unwrap(), (100.0, Some(4239.0)));
+        f.hush_rpm = Some(serde_json::from_str(r#"{"Words":false,"Multiply":256}"#).unwrap());
+        assert_eq!(f.sample(true, |_, _| Ok(0x8f10)).unwrap().1, Some(4096.0));
     }
 }

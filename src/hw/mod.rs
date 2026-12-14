@@ -5,6 +5,7 @@ pub mod asus;
 pub mod cpu;
 pub mod ec;
 pub mod gpu;
+mod ip3;
 pub mod ite;
 pub mod lpc;
 pub mod nbfc;
@@ -87,6 +88,8 @@ pub struct TempReading {
 
 #[derive(Clone, Debug, Default)]
 pub struct ChipReading {
+    /// Firmware CPU temperature, also usable without a separate CPU driver.
+    pub cpu_temp: Option<f32>,
     /// RPM per header; `None` = no tachometer / transient invalid count.
     pub rpm: Vec<Option<f32>>,
     /// Current PWM output per header, 0–100 %.
@@ -95,7 +98,8 @@ pub struct ChipReading {
 }
 
 /// A motherboard fan controller.
-pub trait SuperIo: Send {
+// Controllers live on the engine thread. WMI connections belong to that COM apartment.
+pub trait SuperIo {
     fn name(&self) -> String;
     fn fans(&self) -> usize;
     fn label(&self, i: usize) -> String {
@@ -247,8 +251,10 @@ impl Hub {
         let mut push = |id: &str, name: &str, group: &str, value: f32| {
             sensors.push(Sensor { id: id.into(), name: name.into(), group: group.into(), value });
         };
+        let mut have_cpu = false;
         if let Some(c) = &self.cpu {
             if let Ok(r) = c.read() {
+                have_cpu = true;
                 push("cpu", "CPU", "CPU", r.main);
                 for (i, t) in r.dies.iter().enumerate() {
                     push(&format!("ccd{}", i + 1), &format!("CCD{}", i + 1), "CPU", *t);
@@ -285,6 +291,14 @@ impl Hub {
             match reading {
                 Ok(r) => {
                     status.get_or_insert(Ok(()));
+                    if let Some(temp) = r.cpu_temp {
+                        let id = if have_cpu { format!("{}.cpu", b.prefix) } else { "cpu".into() };
+                        if self.cpu.is_none() {
+                            self.backends.cpu = Ok("IP3 WMI · CPU temperature".into());
+                        }
+                        push(&id, "CPU (IP3)", "CPU", temp);
+                        have_cpu = true;
+                    }
                     for t in &r.temps {
                         push(&format!("{}.{}", b.prefix, t.key), &t.name, "Motherboard", t.value);
                     }

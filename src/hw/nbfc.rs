@@ -21,15 +21,36 @@ const CONFIGS: &str = "share/nbfc/configs/";
 const ALIASES: &str = "share/nbfc/model_support.json";
 
 /// Configs tested with Hush, by model name (the SMBIOS product name).
-const BUNDLED: &[(&str, &str)] = &[(
-    "HP ENVY x360 Convertible 15-eu0xxx",
-    include_str!("../../assets/laptops/HP ENVY x360 Convertible 15-eu0xxx.json"),
-)];
+const BUNDLED: &[(&str, &str)] = &[
+    ("HP ENVY x360 Convertible 15-eu0xxx", include_str!("../../assets/laptops/HP ENVY x360 Convertible 15-eu0xxx.json")),
+    ("AuBox", include_str!("../../assets/laptops/CHUWI AuBox 8745HS.json")),
+];
+
+// CHUWI reuses the product name across different processors.
+fn matches_aubox(product: &str, vendor: &str, cpu: &str) -> bool {
+    matches!(norm(product).as_str(), "aubox" | "chuwi aubox")
+        && norm(vendor) == "chuwi"
+        && cpu.split_whitespace().any(|part| part.eq_ignore_ascii_case("8745HS"))
+}
+
+pub(super) fn is_aubox(product: &str) -> bool {
+    use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
+    let get = |path: &str, key: &str| {
+        RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(path)
+            .and_then(|k| k.get_value::<String, _>(key)).unwrap_or_default()
+    };
+    let vendor = get(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemManufacturer");
+    let cpu = get(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString");
+    matches_aubox(product, &vendor, &cpu)
+}
 
 /// The bundled config for this product, if Hush ships one.
 fn bundled(product: &str) -> Option<(&'static str, &'static str)> {
     let p = norm(product);
-    BUNDLED.iter().find(|(n, _)| norm(n) == p).copied()
+    BUNDLED.iter().find(|(n, _)| match *n {
+        "AuBox" => matches!(p.as_str(), "aubox" | "chuwi aubox") && is_aubox(product),
+        _ => norm(n) == p,
+    }).copied()
 }
 
 /// The last search, cached in `%ProgramData%\Hush\nbfc-lookup.json`.
@@ -78,10 +99,15 @@ pub fn cached() -> Option<Lookup> {
 }
 
 /// Whether a search is due for this machine.
-pub fn due() -> bool {
+pub fn due(laptop: bool) -> bool {
     let product = ec::system_product();
+    let local = bundled(&product).is_some();
+    // Battery-free mini PCs only participate in offline, known-model discovery.
+    if !laptop && !local {
+        return false;
+    }
     // A newer Hush may ship a tested config the last search couldn't know about.
-    cached().is_none_or(|l| l.stale(&product) || (!l.tested && bundled(&product).is_some()))
+    cached().is_none_or(|l| l.stale(&product) || (local && (!l.tested || l.usable().is_none())))
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
@@ -175,7 +201,15 @@ pub fn install() -> Result<String, String> {
         (None, Some(e)) => format!("search failed: {e}"),
         _ => format!("nbfc-linux has no config for {}", l.product),
     })?;
-    let text = std::fs::read_to_string(candidate_path()).map_err(|e| e.to_string())?;
+    let text = if l.tested {
+        let (model, text) = bundled(&ec::system_product()).ok_or("the bundled config doesn't match this machine")?;
+        if model != name {
+            return Err("the hardware has changed, run hush laptop find again".into());
+        }
+        text.to_owned()
+    } else {
+        std::fs::read_to_string(candidate_path()).map_err(|e| e.to_string())?
+    };
     ec::validate(&text)?;
     std::fs::write(ec::config_path(), text).map_err(|e| e.to_string())?;
     Ok(name.to_string())
@@ -229,6 +263,17 @@ mod tests {
         assert_eq!(name, "ASUS VivoBook X505ZA_X505ZA");
         ec::validate(&text).unwrap();
         assert!(download("ASUS Zenbook 14 UM3406KA_UM3406KA").unwrap().is_none());
+    }
+
+    #[test]
+    fn aubox_requires_the_tested_variant() {
+        let cpu = "AMD Ryzen 7 8745HS w/ Radeon 780M Graphics";
+        assert!(matches_aubox("AuBox", " CHUWI ", cpu));
+        assert!(matches_aubox("chuwi  aubox", "Chuwi", cpu));
+        assert!(!matches_aubox("AuBox Pro", "CHUWI", cpu));
+        assert!(!matches_aubox("AuBox", "Other", cpu));
+        assert!(!matches_aubox("AuBox", "CHUWI", "AMD Ryzen 7 8845HS"));
+        assert!(!matches_aubox("AuBox", "CHUWI", "8745HSX"));
     }
 
     #[test]
