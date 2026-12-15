@@ -231,13 +231,14 @@ Hush talks to the motherboard's Super I/O chip, the part that actually drives th
 | Controller | Found on | Status |
 |---|---|---|
 | Nuvoton NCT6779D, NCT6791D, NCT6792D, NCT6793D, NCT6795D, NCT6796D(-R), NCT6797D, NCT6798D, NCT6799D | ASUS, ASRock, Biostar, some MSI / Gigabyte | ✅ Tested on NCT6796D-R (ASRock B550) |
+| Nuvoton NCT6701D | ASUS 800-series (AM5) | ✅ Tested on ROG STRIX B850-A GAMING WIFI ([#3](https://github.com/visiuun/hush/issues/3)): fans, 4 board temperatures. On that board the headers are named (CHA_FAN1, CPU_FAN, …) and CPU_OPT is shown as linked to CPU_FAN, as the board does it |
 | Nuvoton NCT6683D, NCT6686D, NCT6687D | MSI (300 – 700 series) | Supported, feedback welcome |
 | Nuvoton NCT6687D-R | MSI 800 series | Monitoring only for now |
 | ITE IT8613E, IT8620E, IT8625E, IT8628E, IT8631E, IT8638E, IT8655E, IT8665E, IT8686E, IT8688E, IT8689E, IT8696E, IT8721F, IT8728F, IT8772E, IT8792E, IT87952E | Gigabyte, many OEM boards | Supported, feedback welcome |
 
 | Sensors | |
 |---|---|
-| AMD Ryzen (Zen 1 – Zen 5) | Tctl and per-CCD temperatures ✅ tested on Zen 3 |
+| AMD Ryzen (Zen 1 – Zen 5) | Tctl and per-CCD temperatures ✅ tested on Zen 3 and Zen 5 (Ryzen 5 9600X) |
 | Intel Core (Nehalem and newer) | Package temperature |
 | NVIDIA GPUs | Temperature, power, load (NVML) ✅ tested |
 | AMD / Intel GPUs | Temperature (WDDM, same as Task Manager) |
@@ -328,7 +329,7 @@ The C runtime is linked statically (`.cargo/config.toml`), so the binaries run o
 ## Credits
 
 - [PawnIO](https://pawnio.eu) by namazso: the driver and the signed modules in `assets/pawnio` (LGPL-2.1, see `assets/pawnio/COPYING`).
-- [DejikoRU](https://github.com/DejikoRU) contributed and tested the HP ENVY x360 15-eu0xxx and CHUWI AuBox 8745HS configs and documented the AuBox IP3 firmware interface.
+- [DejikoRU](https://github.com/DejikoRU) contributed and tested the HP ENVY x360 15-eu0xxx and CHUWI AuBox 8745HS configs, documented the AuBox IP3 firmware interface, and worked out the NCT6701D and Zen 5 CCD support on a ROG STRIX B850-A.
 - Register maps for the Super I/O chips are based on the research in [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) and the Linux `nct6775`, `nct6683` and `it87` drivers.
 - Built with [egui](https://github.com/emilk/egui), [tray-icon](https://github.com/tauri-apps/tray-icon), [nvml-wrapper](https://github.com/rust-nvml/nvml-wrapper) and [windows-rs](https://github.com/microsoft/windows-rs).
 

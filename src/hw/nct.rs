@@ -29,6 +29,7 @@ pub enum Model {
     Nct6797D,
     Nct6798D,
     Nct6799D,
+    Nct6701D,
     Nct6683D,
     Nct6686D,
     Nct6687D,
@@ -49,6 +50,7 @@ impl Model {
             (0xD4, 0x51) => Self::Nct6797D,
             (0xD4, 0x2B) => Self::Nct6798D,
             (0xD8, 0x02) => Self::Nct6799D,
+            (0xD8, 0x06) => Self::Nct6701D,
             (0xC7, 0x32) => Self::Nct6683D,
             (0xD4, 0x40 | 0x41) => Self::Nct6686D,
             (0xD5, 0x92) => {
@@ -73,6 +75,7 @@ impl Model {
             Self::Nct6797D => "Nuvoton NCT6797D",
             Self::Nct6798D => "Nuvoton NCT6798D",
             Self::Nct6799D => "Nuvoton NCT6799D",
+            Self::Nct6701D => "Nuvoton NCT6701D",
             Self::Nct6683D => "Nuvoton NCT6683D",
             Self::Nct6686D => "Nuvoton NCT6686D",
             Self::Nct6687D => "Nuvoton NCT6687D",
@@ -182,6 +185,8 @@ fn source_name(src: u8) -> Option<(&'static str, &'static str)> {
 }
 
 pub struct Nct {
+    /// ROG STRIX B850-A GAMING WIFI: the only board whose headers are named and checked.
+    b850_a: bool,
     lpc: Lpc,
     model: Model,
     base: u16,
@@ -234,7 +239,8 @@ impl Nct {
             _ => SLOTS_B,
         };
         let key = format!("{}@{base:#x}", model.name());
-        let me = Self { lpc, model, base, fans, pwm_out, slots, state: BiosState::load(key, fans) };
+        let b850_a = model == Model::Nct6701D && super::lpc::board().1.eq_ignore_ascii_case("ROG STRIX B850-A GAMING WIFI");
+        let me = Self { b850_a, lpc, model, base, fans, pwm_out, slots, state: BiosState::load(key, fans) };
         let vendor = {
             let mut s = me.bank()?;
             ((s.read(0x804F)? as u16) << 8) | s.read(0x004F)? as u16
@@ -250,6 +256,9 @@ impl Nct {
     }
 
     fn set_duty(&mut self, i: usize, pct: f32) -> Result<(), String> {
+        if self.b850_a && i == B850_A_OPT {
+            return Err("CPU_OPT is linked to CPU_FAN".into());
+        }
         let raw = (pct.clamp(0.0, 100.0) * 2.55).round() as u8;
         let mut s = self.bank()?;
         let mode = s.read(FAN_MODE[i])?;
@@ -277,9 +286,31 @@ impl Nct {
     }
 }
 
+/// ROG STRIX B850-A header names, by Hush fan index (tested by DejikoRU, issue #3). The four
+/// CHA_FAN labels are the observed order, not a traced one.
+const B850_A_HEADERS: [&str; 7] = ["CHA_FAN1", "CPU_FAN", "CHA_FAN2", "CHA_FAN3", "CPU_OPT", "CHA_FAN4", "AIO_PUMP"];
+/// CPU_OPT follows CPU_FAN's control group: its own PWM register changes nothing.
+const B850_A_OPT: usize = 4;
+
+/// NCT6701D temperature registers: (register, key, name). Unlike the older chips it has no
+/// source-select slots to decode.
+const NCT6701D_TEMPS: [(u16, &str, &str); 4] =
+    [(0x490, "systin", "Motherboard"), (0x491, "vrm", "VRM"), (0x409, "cpu_package", "CPU Package"), (0x4F4, "cpu_board", "CPU (Board)")];
+
 impl SuperIo for Nct {
     fn name(&self) -> String {
         format!("{} @ {:#x}", self.model.name(), self.base)
+    }
+
+    fn label(&self, i: usize) -> String {
+        match self.b850_a.then(|| B850_A_HEADERS.get(i)).flatten() {
+            Some(n) => (*n).into(),
+            None => format!("Fan {}", i + 1),
+        }
+    }
+
+    fn controllable(&self, i: usize) -> bool {
+        !(self.b850_a && i == B850_A_OPT)
     }
 
     fn fans(&self) -> usize {
@@ -299,6 +330,16 @@ impl SuperIo for Nct {
                 _ => None,
             });
             r.duty.push(s.read(self.pwm_out[i])? as f32 / 2.55);
+        }
+        if self.model == Model::Nct6701D {
+            for (reg, key, name) in NCT6701D_TEMPS {
+                let raw = s.read(reg)?;
+                // Unconnected / invalid codes.
+                if !matches!(raw, 0x00 | 0xA0 | 0x7E..=0x80) {
+                    r.temps.push(TempReading { key: key.into(), name: name.into(), value: raw as i8 as f32 });
+                }
+            }
+            return Ok(r);
         }
         let mut seen = Vec::new();
         for &(reg, half_reg, half_bit, src_reg) in self.slots {

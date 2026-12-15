@@ -251,6 +251,30 @@ pub struct Ec {
     initialized: bool,
     state: BiosState,
     mismatch: Option<String>,
+    /// Per fan: the last accepted (duty, rpm) and how many ticks a jump has been held back.
+    last: Vec<Option<(f32, f32)>>,
+    held: Vec<u8>,
+}
+
+/// A tach that jumps by more than this in one tick is a glitch (low-speed EC readings can
+/// briefly report 8000 RPM / 100 % on a fan that runs at 270).
+const RPM_JUMP: f32 = 2500.0;
+/// Ticks a glitch can be held back before it's believed after all.
+const MAX_HELD: u8 = 2;
+
+/// Holds the previous sample while a reading jumps implausibly, until it repeats.
+fn deglitch(last: &mut Option<(f32, f32)>, held: &mut u8, duty: f32, rpm: f32) -> (f32, f32) {
+    match *last {
+        Some((d, r)) if (rpm - r).abs() > RPM_JUMP && *held < MAX_HELD => {
+            *held += 1;
+            (d, r)
+        }
+        _ => {
+            *held = 0;
+            *last = Some((duty, rpm));
+            (duty, rpm)
+        }
+    }
 }
 
 /// `Ok(None)` = no laptop config in place.
@@ -292,7 +316,7 @@ pub fn probe(driver: bool) -> Result<Option<Box<dyn SuperIo>>, String> {
     let mismatch = (!model.is_empty() && !prod.is_empty() && !prod.contains(&model) && !model.contains(&prod))
         .then(|| format!("config is for {}, this is {product}", cfg.notebook_model));
     let n = cfg.fan_configurations.len();
-    let mut ec = Ec { io, cfg, manual: vec![false; n], initialized: false, state: BiosState::load("ec".into(), n), mismatch };
+    let mut ec = Ec { io, cfg, manual: vec![false; n], initialized: false, state: BiosState::load("ec".into(), n), mismatch, last: vec![None; n], held: vec![0; n] };
     // Left in manual mode by a run that didn't exit cleanly.
     if (0..n).any(|i| ec.state.is_taken(i)) {
         let _ = ec.release_all();
@@ -420,8 +444,14 @@ impl SuperIo for Ec {
     fn read(&mut self) -> Result<ChipReading, String> {
         let _g = self.io.lock()?;
         let mut r = ChipReading::default();
-        for f in &self.cfg.fan_configurations {
-            let (duty, rpm) = f.sample(self.io.words, |reg, words| self.io.read_as(reg, words))?;
+        for (i, f) in self.cfg.fan_configurations.iter().enumerate() {
+            let (mut duty, mut rpm) = f.sample(self.io.words, |reg, words| self.io.read_as(reg, words))?;
+            if let Some(v) = rpm {
+                (duty, rpm) = {
+                    let (d, v) = deglitch(&mut self.last[i], &mut self.held[i], duty, v);
+                    (d, Some(v))
+                };
+            }
             r.rpm.push(rpm);
             r.duty.push(duty);
         }
@@ -543,5 +573,18 @@ mod tests {
         }).unwrap(), (100.0, Some(4239.0)));
         f.hush_rpm = Some(serde_json::from_str(r#"{"Words":false,"Multiply":256}"#).unwrap());
         assert_eq!(f.sample(true, |_, _| Ok(0x8f10)).unwrap().1, Some(4096.0));
+    }
+
+    #[test]
+    fn glitches_are_held_back_but_real_changes_get_through() {
+        let (mut last, mut held) = (None, 0u8);
+        assert_eq!(deglitch(&mut last, &mut held, 5.0, 270.0), (5.0, 270.0));
+        // 270 -> 8000 in one tick is a glitch: the old sample stays...
+        assert_eq!(deglitch(&mut last, &mut held, 100.0, 8000.0), (5.0, 270.0));
+        assert_eq!(deglitch(&mut last, &mut held, 5.0, 275.0), (5.0, 275.0));
+        // ...but a jump that persists is believed after two ticks.
+        assert_eq!(deglitch(&mut last, &mut held, 100.0, 4000.0), (5.0, 275.0));
+        assert_eq!(deglitch(&mut last, &mut held, 100.0, 4000.0), (5.0, 275.0));
+        assert_eq!(deglitch(&mut last, &mut held, 100.0, 4000.0), (100.0, 4000.0));
     }
 }

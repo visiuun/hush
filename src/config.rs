@@ -239,6 +239,9 @@ pub struct Settings {
     pub notify_stall: bool,
     pub history_minutes: u32,
     pub theme: Theme,
+    /// The profile picked by hand in the top bar / tray / `hush profile`, kept across restarts.
+    /// `None` = automatic.
+    pub pinned_profile: Option<String>,
     /// Ask GitHub for a newer release at start and once a day. Nothing installs without a click.
     pub auto_update: bool,
 }
@@ -265,6 +268,7 @@ impl Default for Settings {
             notify_stall: true,
             history_minutes: 30,
             theme: Theme::Dark,
+            pinned_profile: None,
             auto_update: true,
         }
     }

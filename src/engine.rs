@@ -258,12 +258,13 @@ impl Engine {
                     sh: sh2,
                     rx,
                     hub: Hub::open(),
+                    pinned: cfg.settings.pinned_profile.clone().filter(|p| cfg.profile(p).is_some()),
                     cfg,
                     cfg_rev: 0,
                     dirty_since: None,
                     ctl: HashMap::new(),
                     overrides: BTreeMap::new(),
-                    pinned: None,
+                    // (`pinned`, above, comes back from the config: a hand-picked profile survives restarts.)
                     boost_until: None,
                     paused: false,
                     critical: false,
@@ -340,7 +341,11 @@ impl Engine {
 
     fn handle(&mut self, c: Cmd) {
         match c {
-            Cmd::SetProfile(p) => self.pinned = p.and_then(|p| self.cfg.profile(&p).map(|p| p.name.clone())),
+            Cmd::SetProfile(p) => {
+                self.pinned = p.and_then(|p| self.cfg.profile(&p).map(|p| p.name.clone()));
+                let pinned = self.pinned.clone();
+                self.edit_cfg(|c| c.settings.pinned_profile = pinned);
+            }
             Cmd::Override { fan, mode: Some(m) } => {
                 self.overrides.insert(fan, m);
             }

@@ -1,6 +1,6 @@
 [package]
 name = "hush"
-version = "1.5.0"
+version = "1.5.1"
 edition = "2024"
 description = "Minimal, smart fan control for Windows"
 authors = ["visiuun"]

@@ -29,7 +29,8 @@ const BUNDLED: &[(&str, &str)] = &[
 // CHUWI reuses the product name across different processors.
 fn matches_aubox(product: &str, vendor: &str, cpu: &str) -> bool {
     matches!(norm(product).as_str(), "aubox" | "chuwi aubox")
-        && norm(vendor) == "chuwi"
+        // SMBIOS says "CHUWI Innovation And Technology(ShenZhen)co.,Ltd".
+        && norm(vendor).split(' ').next() == Some("chuwi")
         && cpu.split_whitespace().any(|part| part.eq_ignore_ascii_case("8745HS"))
 }
 
@@ -270,6 +271,8 @@ mod tests {
         let cpu = "AMD Ryzen 7 8745HS w/ Radeon 780M Graphics";
         assert!(matches_aubox("AuBox", " CHUWI ", cpu));
         assert!(matches_aubox("chuwi  aubox", "Chuwi", cpu));
+        assert!(matches_aubox("AuBox", "CHUWI Innovation And Technology(ShenZhen)co.,Ltd", cpu));
+        assert!(!matches_aubox("AuBox", "Chuwiness Inc", cpu));
         assert!(!matches_aubox("AuBox Pro", "CHUWI", cpu));
         assert!(!matches_aubox("AuBox", "Other", cpu));
         assert!(!matches_aubox("AuBox", "CHUWI", "AMD Ryzen 7 8845HS"));
