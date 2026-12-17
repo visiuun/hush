@@ -313,6 +313,10 @@ impl SuperIo for Nct {
         !(self.b850_a && i == B850_A_OPT)
     }
 
+    fn linked(&self, i: usize) -> Option<String> {
+        (self.b850_a && i == B850_A_OPT).then(|| "CPU_FAN".into())
+    }
+
     fn fans(&self) -> usize {
         self.fans
     }

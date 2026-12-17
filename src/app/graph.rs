@@ -199,6 +199,8 @@ pub struct Live {
     pub temp: Option<f32>,
     pub duty: f32,
     pub target: Option<f32>,
+    /// Set for pumps: the curve never goes below this.
+    pub pump_floor: Option<f32>,
 }
 
 /// Drag points · double-click to add · right-click to remove. Returns true on edit.
@@ -230,13 +232,13 @@ pub fn curve_editor(ui: &mut Ui, id: &str, curve: &mut Curve, live: &Live, calib
     }
 
     // Zero-RPM band / floor.
-    if curve.zero_rpm {
+    if curve.zero_rpm && live.pump_floor.is_none() {
         let r = Rect::from_min_max(pos2(plot.left(), y_of(curve.stop_below)), plot.max);
         p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(96, 165, 250, 10));
         p.text(pos2(plot.right() - 6.0, y_of(curve.stop_below) - 8.0), Align2::RIGHT_CENTER, "fan stops below", reg(10.0), BLUE().gamma_multiply(0.8));
         dashed_h(&p, plot, y_of(curve.stop_below), BLUE().gamma_multiply(0.5));
     } else {
-        let floor = curve.min_duty.max(calib.map_or(0.0, |c| c.stop_duty + 3.0));
+        let floor = curve.min_duty.max(calib.map_or(0.0, |c| c.stop_duty + 3.0)).max(live.pump_floor.unwrap_or(0.0));
         dashed_h(&p, plot, y_of(floor), FAINT());
         p.text(pos2(plot.right() - 6.0, y_of(floor) - 8.0), Align2::RIGHT_CENTER, format!("floor {floor:.0}%"), reg(10.0), DIM());
     }

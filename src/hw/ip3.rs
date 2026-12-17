@@ -49,15 +49,19 @@ struct GetTemp {
 
 type Reply = HashMap<String, serde_json::Value>;
 
+/// The firmware acknowledges a write with `ResultStatus` 0. It has no `ReturnValue`: WMI driver
+/// methods don't return one, and the `True` PowerShell shows is added by `Invoke-CimMethod`.
 fn check_reply(method: &str, reply: &Reply) -> Result<(), String> {
-    let write = method == "SetFanControl";
-    if (write || reply.contains_key("ReturnValue")) && reply.get("ReturnValue").and_then(|v| v.as_bool()) != Some(true) {
-        return Err(format!("IP3 {method} failed (ReturnValue)"));
+    let acknowledged = match reply.get("ResultStatus") {
+        Some(v) => v.as_u64() == Some(0),
+        None => method != "SetFanControl",
+    };
+    if acknowledged && reply.get("ReturnValue").and_then(|v| v.as_bool()) != Some(false) {
+        return Ok(());
     }
-    if (write || reply.contains_key("ResultStatus")) && reply.get("ResultStatus").and_then(|v| v.as_u64()) != Some(0) {
-        return Err(format!("IP3 {method} failed (ResultStatus)"));
-    }
-    Ok(())
+    let mut got: Vec<String> = reply.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    got.sort();
+    Err(format!("IP3 {method} failed ({})", if got.is_empty() { "empty reply".into() } else { got.join(", ") }))
 }
 
 fn reading(rpm: &Reply, temp: Option<&Reply>, commanded: Option<u8>) -> Result<ChipReading, String> {
@@ -82,6 +86,8 @@ struct Ip3 {
     path: String,
     commanded: Option<u8>,
     state: BiosState,
+    last: Option<(f32, f32)>,
+    held: u8,
 }
 
 pub(super) fn probe() -> Result<Box<dyn SuperIo>, String> {
@@ -99,9 +105,14 @@ pub(super) fn probe() -> Result<Box<dyn SuperIo>, String> {
         path: device.path,
         commanded: None,
         state: BiosState::load("ip3".into(), 1),
+        last: None,
+        held: 0,
     };
     // Recover a fan left in manual mode by an interrupted run. Otherwise probing only reads.
-    chip.apply(0, None)?;
+    // If that fails the fan stays marked as taken, and the engine's first BIOS write tries again.
+    if let Err(e) = chip.apply(0, None) {
+        crate::log(format!("IP3 could not restore BIOS control at start: {e}"));
+    }
     chip.read()?;
     Ok(Box::new(chip))
 }
@@ -138,7 +149,12 @@ impl SuperIo for Ip3 {
     fn read(&mut self) -> Result<ChipReading, String> {
         let rpm = self.call("GetFanControl", GetFan { fan_number: FAN })?;
         let temp = self.call("GetHwTemp", GetTemp { hw_temp_type: 1 }).ok();
-        reading(&rpm, temp.as_ref(), self.commanded)
+        let mut r = reading(&rpm, temp.as_ref(), self.commanded)?;
+        // Same one-off 8000 RPM readings as through the EC, seen while the fan stops.
+        if let Some(v) = r.rpm[0] {
+            r.rpm[0] = Some(ec::deglitch(&mut self.last, &mut self.held, r.duty[0], v).1);
+        }
+        Ok(r)
     }
 
     fn apply(&mut self, _: usize, duty: Option<f32>) -> Result<(), String> {
@@ -207,12 +223,16 @@ mod tests {
     #[test]
     fn require_positive_write_acknowledgement() {
         for (json, ok) in [
+            // What WMI really hands over (issue #2): no ReturnValue at all.
+            (r#"{"ResultStatus":0}"#, true),
+            (r#"{"ResultStatus":1}"#, false),
             (r#"{"ResultStatus":0,"ReturnValue":true}"#, true),
             (r#"{"ResultStatus":1,"ReturnValue":true}"#, false),
             (r#"{"ResultStatus":0,"ReturnValue":false}"#, false),
             ("{}", false),
         ] {
-            assert_eq!(check_reply("SetFanControl", &serde_json::from_str(json).unwrap()).is_ok(), ok);
+            assert_eq!(check_reply("SetFanControl", &serde_json::from_str(json).unwrap()).is_ok(), ok, "{json}");
         }
+        assert!(check_reply("GetFanControl", &serde_json::from_str(r#"{"FanDuty":1583}"#).unwrap()).is_ok());
     }
 }

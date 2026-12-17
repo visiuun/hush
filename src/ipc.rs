@@ -82,7 +82,7 @@ fn resolve_fan(sh: &Shared, s: &str) -> Option<String> {
     let snap = sh.snapshot();
     let s = s.trim();
     let lower = s.to_lowercase();
-    if let Some(f) = snap.fans.iter().find(|f| f.id == lower || f.name.to_lowercase() == lower) {
+    if let Some(f) = snap.fans.iter().find(|f| f.id == lower || f.name.to_lowercase() == lower || f.header.to_lowercase() == lower) {
         return Some(f.id.clone());
     }
     if let Ok(n) = s.parse::<usize>() {
@@ -117,6 +117,19 @@ pub fn handle(sh: &Arc<Shared>, hooks: &Hooks, req: Request) -> Response {
         }
         Request::Set { fan, mode } => match resolve_fan(sh, &fan) {
             Some(id) => {
+                if let Some(f) = sh.snapshot().fan(&id) {
+                    if !f.controllable {
+                        return Response::err(match &f.linked {
+                            Some(l) => format!("{} is linked to {l} and can't be set on its own", f.name),
+                            None => format!("{} is read-only", f.name),
+                        });
+                    }
+                    if let (Some(floor), FanMode::Fixed { duty }) = (f.pump_floor, &mode) {
+                        if *duty < floor {
+                            return Response::err(format!("{} is a pump: the lowest duty is {floor:.0} % (change it in Fans & curves)", f.name));
+                        }
+                    }
+                }
                 let msg = match &mode {
                     FanMode::Fixed { duty } => format!("{id} → {duty:.0} %"),
                     FanMode::Bios => format!("{id} → BIOS control"),
@@ -151,7 +164,7 @@ pub fn handle(sh: &Arc<Shared>, hooks: &Hooks, req: Request) -> Response {
         }
         Request::Calibrate { fans } => {
             let ids: Vec<String> = if fans.is_empty() || fans.iter().any(|f| f == "all") {
-                sh.snapshot().fans.iter().filter(|f| !f.hidden).map(|f| f.id.clone()).collect()
+                sh.snapshot().fans.iter().filter(|f| !f.hidden && f.controllable).map(|f| f.id.clone()).collect()
             } else {
                 match fans.iter().map(|f| resolve_fan(sh, f).ok_or(f.clone())).collect::<Result<Vec<_>, _>>() {
                     Ok(v) => v,

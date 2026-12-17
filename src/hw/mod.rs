@@ -3,6 +3,7 @@
 
 pub mod asus;
 pub mod cpu;
+mod ddr5;
 pub mod ec;
 pub mod gpu;
 mod ip3;
@@ -11,6 +12,8 @@ pub mod lpc;
 pub mod nbfc;
 pub mod nct;
 pub mod pawnio;
+mod poll;
+mod storage;
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +35,12 @@ pub struct Fan {
     pub manual: bool,
     /// False for tachometer-only headers.
     pub controllable: bool,
+    /// The header this one follows on the board, when it can't be driven on its own.
+    #[serde(default)]
+    pub linked: Option<String>,
+    /// The board calls this a pump header: it must never be stopped.
+    #[serde(default)]
+    pub pump: bool,
     /// Reported by the platform (laptop firmware / EC config) rather than found on a header:
     /// always real, even while it sits at 0 RPM or has no tachometer at all.
     #[serde(default)]
@@ -108,6 +117,10 @@ pub trait SuperIo {
     fn controllable(&self, _i: usize) -> bool {
         true
     }
+    /// The header that drives this one, for headers the board ties together.
+    fn linked(&self, _i: usize) -> Option<String> {
+        None
+    }
     fn read(&mut self) -> Result<ChipReading, String>;
     /// `Some(pct)` = manual duty, `None` = hand the header back to the BIOS.
     fn apply(&mut self, i: usize, duty: Option<f32>) -> Result<(), String>;
@@ -142,6 +155,8 @@ pub struct Hub {
     boards: Vec<Board>,
     cpu: Option<cpu::CpuTemps>,
     gpus: Vec<gpu::Gpu>,
+    storage: poll::Poller,
+    ddr5: Option<poll::Poller>,
     pub backends: Backends,
 }
 
@@ -238,7 +253,21 @@ impl Hub {
             }
             Err(e) => (Vec::new(), Err(e)),
         };
-        Self { boards, cpu, gpus, backends: Backends { superio: sio, cpu: cpu_s, gpu: gpu_s } }
+        Self { boards, cpu, gpus, storage: storage::start(), ddr5: None, backends: Backends { superio: sio, cpu: cpu_s, gpu: gpu_s } }
+    }
+
+    /// DDR5 temperatures go over the SMBus, so they are only read when asked for.
+    pub fn enable_ddr5(&mut self, on: bool) {
+        if on != self.ddr5.is_some() {
+            self.ddr5 = on.then(ddr5::start);
+        }
+    }
+
+    /// Optional sensor sources for the hardware list: name, working, description.
+    pub fn extra_backends(&self) -> Vec<(String, bool, String)> {
+        let mut v = vec![("Drives", self.storage.status())];
+        v.extend(self.ddr5.as_ref().map(|d| ("DDR5", d.status())));
+        v.into_iter().map(|(n, (ok, text))| (n.to_string(), ok, text)).collect()
     }
 
     pub fn chip_name(&self) -> Option<String> {
@@ -270,6 +299,9 @@ impl Hub {
                     extra.gpu_util = r.util;
                 }
             }
+        }
+        for s in self.storage.sensors().into_iter().chain(self.ddr5.iter().flat_map(|d| d.sensors())) {
+            push(&s.id, &s.name, &s.group, s.value);
         }
         let mut status: Option<Result<(), String>> = None;
         for b in &mut self.boards {
@@ -310,6 +342,8 @@ impl Hub {
                             duty: r.duty.get(i).copied().unwrap_or(0.0),
                             manual: b.chip.is_manual(i),
                             controllable: b.chip.controllable(i),
+                            linked: b.chip.linked(i),
+                            pump: b.chip.label(i).to_ascii_lowercase().contains("pump"),
                             builtin: b.chip.builtin(),
                         });
                     }

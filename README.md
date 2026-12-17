@@ -90,12 +90,13 @@ Prefer no installer? Grab **`Hush-x.y.z-portable.zip`**, extract it anywhere and
 
 Pinning a profile from the top bar, the tray or `hush profile <name>` overrides the rules until you go back to *Auto*.
 
-**Calibration.** About 90 s per fan: Hush measures max RPM, the duty where the fan stalls and the duty it needs to start again. Curve floors and kick-starts then use the real numbers, and empty headers get detected and hidden.
+**Calibration.** About 90 s per fan: Hush measures max RPM, the duty where the fan stalls and the duty it needs to start again. Curve floors and kick-starts then use the real numbers, and empty headers get detected and hidden. Pumps are only measured above their minimum, never stopped.
 
 **Safety first.**
 
 - **Critical temperature**: any CPU/GPU sensor at or above the limit (default 90 °C) sends every fan to 100 %.
 - **Lost sensors**: fans whose curve sensors disappear go to a failsafe duty.
+- **Pumps never stop**: headers the board calls a pump (AIO_PUMP, Pump Fan), and any header you mark as one, have no zero RPM and stay above a minimum duty in every profile, override and calibration. The minimum starts at 40 %. Pumps differ, so set it to what yours allows in Fans & curves.
 - **Stall detection**: a fan that should spin but reads 0 RPM raises an alert.
 - **Exit, crash or panic**: every header is handed back to the BIOS Smart Fan configuration it had before. The original state is written to disk the moment a header is taken over, so even a hard kill or power loss can't leave you with a "manual" state as the new original.
 - **GPU fans are never touched.** Hush only reads GPU temperatures; the graphics driver keeps its fans.
@@ -115,7 +116,7 @@ Pinning a profile from the top bar, the tray or `hush profile <name>` overrides 
 | Page | |
 |---|---|
 | **Overview** | CPU, GPU and board temperatures, every fan with RPM, duty and mode, temperature and fan history |
-| **Fans & curves** | Pick a fan and a profile, set BIOS / Fixed / Curve, drag the curve, tune smoothing, hysteresis, look-ahead, ramps, zero-RPM; calibrate; rename or hide |
+| **Fans & curves** | Pick a fan and a profile, set BIOS / Fixed / Curve, drag the curve, tune smoothing, hysteresis, look-ahead, ramps, zero-RPM; copy a curve to the fans you pick; calibrate; mark pumps; rename or hide |
 | **Automation** | Base profile and rules |
 | **Settings** | Theme, updates, startup, tray behaviour, update rate, critical temperature, failsafe duty, history length, hardware status, CLI |
 
@@ -243,6 +244,8 @@ Hush talks to the motherboard's Super I/O chip, the part that actually drives th
 | NVIDIA GPUs | Temperature, power, load (NVML) ✅ tested |
 | AMD / Intel GPUs | Temperature (WDDM, same as Task Manager) |
 | Motherboard | Whatever the Super I/O exposes (board, socket, chipset, VRM, …) |
+| SSDs | Temperature of NVMe and SATA SSDs, read through Windows every 5 s ✅ tested. Hard disks are left alone so they can spin down |
+| DDR5 modules | Off by default: Settings → Hardware → DDR5 temperatures. AMD boards only. The readings were tested on a ROG STRIX B850-A by [DejikoRU](https://github.com/visiuun/hush/issues/3) |
 
 ### Laptops
 
@@ -265,7 +268,7 @@ You can also pick a config by hand: save it as `%ProgramData%\Hush\laptop.json` 
 
 **CHUWI AuBox 8745HS.** Hush checks the manufacturer, product and processor offline even without a battery. Choose **Settings → Hardware → Use it** for EC control. If you already use the config from issue #2, Hush leaves it alone. To enable full RPM readings, quit Hush, replace the existing `HushRpm` block with the one above and restart. The original config measured only the high byte. The full reading still needs confirmation on hardware. The EC percentage estimates relative fan speed. The reporter saw brief spikes at 5% and near stop, with 7% the lowest verified stable nonzero setting. The full 0–100% range remains available.
 
-To try **experimental IP3 WMI** on that AuBox, quit Hush, set the top-level `"HushBackend": "IP3"` in the AuBox `laptop.json` and restart. Set it back to `"EC"` to revert. IP3 uses the firmware's `PowerSwitchInterface` for fan 1 and CPU temperature, with no direct EC fallback. RPM comes from the firmware. Duty shows the last accepted command, or zero while the BIOS is in charge. The reporter tested the firmware methods independently. Hush's integration still needs a hardware test.
+To try **experimental IP3 WMI** on that AuBox, quit Hush, set the top-level `"HushBackend": "IP3"` in the AuBox `laptop.json` and restart. Set it back to `"EC"` to revert. IP3 uses the firmware's `PowerSwitchInterface` for fan 1 and CPU temperature, with no direct EC fallback. RPM comes from the firmware. Duty shows the last accepted command, or zero while the BIOS is in charge. The reporter tested the firmware methods independently. Up to 1.5.1 Hush took every accepted command for a failure; that is fixed in 1.6.0 and still needs a hardware test.
 
 On exit or pause, Hush asks the firmware to resume fan control. After an interrupted run, Hush attempts to restore control at the next start. Don't run Hush next to another laptop fan tool (Armoury Crate fan control, G-Helper, NBFC, OMEN Gaming Hub, Lenovo Vantage, …).
 
@@ -280,7 +283,7 @@ Hush shares the hardware bus politely (the standard `Access_ISABUS` / `Access_PC
 ```text
 hush-app.exe  (elevated, tray + window)
  ├─ engine thread    sensors → per-fan pipeline → register writes, once per tick
- ├─ hardware hub     PawnIO modules: LpcIO (Super I/O), AMDFamily17 / IntelMSR (CPU); NVML / WDDM (GPU)
+ ├─ hardware hub     PawnIO modules: LpcIO (Super I/O), AMDFamily17 / IntelMSR (CPU), SmbusPIIX4 (DDR5, opt-in); NVML / WDDM (GPU)
  ├─ automation       pinned profile → first matching rule → base profile
  └─ pipe server      \\.\pipe\hush  ←  hush.exe, scripts, Stream Deck, …
 ```
@@ -329,7 +332,7 @@ The C runtime is linked statically (`.cargo/config.toml`), so the binaries run o
 ## Credits
 
 - [PawnIO](https://pawnio.eu) by namazso: the driver and the signed modules in `assets/pawnio` (LGPL-2.1, see `assets/pawnio/COPYING`).
-- [DejikoRU](https://github.com/DejikoRU) contributed and tested the HP ENVY x360 15-eu0xxx and CHUWI AuBox 8745HS configs, documented the AuBox IP3 firmware interface, and worked out the NCT6701D and Zen 5 CCD support on a ROG STRIX B850-A.
+- [DejikoRU](https://github.com/DejikoRU) contributed and tested the HP ENVY x360 15-eu0xxx and CHUWI AuBox 8745HS configs, documented the AuBox IP3 firmware interface, and worked out the NCT6701D and Zen 5 CCD support on a ROG STRIX B850-A. The SSD and DDR5 temperatures are based on their patches.
 - Register maps for the Super I/O chips are based on the research in [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) and the Linux `nct6775`, `nct6683` and `it87` drivers.
 - Built with [egui](https://github.com/emilk/egui), [tray-icon](https://github.com/tauri-apps/tray-icon), [nvml-wrapper](https://github.com/rust-nvml/nvml-wrapper) and [windows-rs](https://github.com/microsoft/windows-rs).
 

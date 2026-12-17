@@ -4,7 +4,7 @@ use super::graph::{self, Live, Series};
 use super::tray::{Action, Tray};
 use super::widgets::*;
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2, vec2};
-use hushcore::config::{Config, Curve, FanMode, Mix, Preset, Profile, Rule, Theme, Trigger};
+use hushcore::config::{Config, Curve, FanMode, Mix, PUMP_MIN_DEFAULT, PUMP_MIN_LOWEST, Preset, Profile, Rule, Theme, Trigger};
 use hushcore::engine::{Cmd, Shared, Snapshot};
 use hushcore::update::{self, State as UpdateState};
 use hushcore::winutil;
@@ -59,6 +59,8 @@ pub struct App {
     fans_rpm: bool,
     startup: bool,
     stash: HashMap<(String, String), Curve>,
+    /// Fans ticked in "Copy to…".
+    copy_to: Vec<String>,
     proc_buf: HashMap<usize, String>,
     running_apps: Vec<String>,
     new_profile: String,
@@ -111,6 +113,7 @@ impl App {
             fans_rpm: true,
             startup: winutil::startup_enabled(),
             stash: HashMap::new(),
+            copy_to: Vec::new(),
             proc_buf: HashMap::new(),
             running_apps: Vec::new(),
             new_profile: String::new(),
@@ -426,8 +429,10 @@ impl App {
                     ui.painter().rect(rect, CornerRadius::same(10), fill, Stroke::new(1.0, if sel { BORDER_HI() } else { BORDER() }), StrokeKind::Inside);
                     let alpha = if f.hidden { 0.45 } else { 1.0 };
                     ui.painter().text(rect.min + vec2(14.0, 18.0), Align2::LEFT_CENTER, &f.name, semi(13.0), TEXT().gamma_multiply(alpha));
-                    let mode = cfg.profile(&profile).and_then(|p| p.fans.get(&f.id)).map(|m| m.label()).unwrap_or("BIOS");
-                    ui.painter().text(rect.min + vec2(14.0, 37.0), Align2::LEFT_CENTER, format!("{} · {}", f.id, mode), reg(11.0), DIM().gamma_multiply(alpha));
+                    let mode = if f.controllable { cfg.profile(&profile).and_then(|p| p.fans.get(&f.id)).map(|m| m.label()).unwrap_or("BIOS") } else { &f.mode };
+                    // The header's own name only adds something once the fan was renamed.
+                    let sub = if f.name == f.header { mode.to_string() } else { format!("{} · {mode}", f.header) };
+                    ui.painter().text(rect.min + vec2(14.0, 37.0), Align2::LEFT_CENTER, sub, reg(11.0), DIM().gamma_multiply(alpha));
                     let rpm = f.rpm.map(|r| format!("{r:.0}")).unwrap_or_else(|| "—".into());
                     ui.painter().text(pos2(rect.right() - 14.0, rect.top() + 18.0), Align2::RIGHT_CENTER, rpm, mono(13.0), if f.stalled { RED() } else { TEXT().gamma_multiply(alpha) });
                     ui.painter().text(pos2(rect.right() - 14.0, rect.top() + 37.0), Align2::RIGHT_CENTER, format!("{:.0}%", f.duty), mono(11.0), DIM());
@@ -442,10 +447,10 @@ impl App {
                 });
                 ui.add_space(8.0);
                 if button(ui, I_RULER, "Calibrate all fans", Kind::Secondary, Some(list_w), 32.0)
-                    .on_hover_text("Measures each visible fan's max RPM and the duty where it stalls / starts (~90 s per fan). Other fans keep running normally.")
+                    .on_hover_text("Measures each visible fan's max RPM and the duty where it stalls / starts (~90 s per fan). Other fans keep running normally. Pumps are only measured above their minimum.")
                     .clicked()
                 {
-                    let ids = s.fans.iter().filter(|f| !f.hidden).map(|f| f.id.clone()).collect();
+                    let ids = s.fans.iter().filter(|f| !f.hidden && f.controllable).map(|f| f.id.clone()).collect();
                     self.sh.send(Cmd::Calibrate(ids));
                 }
             });
@@ -465,12 +470,14 @@ impl App {
         card(ui, "", |ui| {
             ui.horizontal(|ui| {
                 let mut name = info.name.clone();
-                let r = text_field(ui, &mut name, &f.id, 200.0);
+                let r = text_field(ui, &mut name, &f.header, 200.0);
                 if r.changed() {
                     let id = f.id.clone();
                     self.sh.edit_config(|c| c.fans.entry(id).or_default().name = name);
                 }
-                ui.label(RichText::new(f.id.as_str()).font(mono(11.0)).color(FAINT()));
+                if f.name != f.header {
+                    ui.label(RichText::new(f.header.as_str()).font(mono(11.0)).color(FAINT())).on_hover_text(format!("{} on the command line and in the config", f.id));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let mut vis = !info.hidden;
                     if toggle(ui, &mut vis).on_hover_text("Show this header in the overview, boost and critical override").changed() {
@@ -484,7 +491,7 @@ impl App {
                         if button(ui, "", "Cancel", Kind::Danger, None, 30.0).clicked() {
                             self.sh.send(Cmd::CancelCalibration);
                         }
-                    } else if button(ui, I_RULER, "Calibrate", Kind::Secondary, None, 30.0).clicked() {
+                    } else if f.controllable && button(ui, I_RULER, "Calibrate", Kind::Secondary, None, 30.0).clicked() {
                         self.sh.send(Cmd::Calibrate(vec![f.id.clone()]));
                     }
                 });
@@ -494,6 +501,9 @@ impl App {
             ui.horizontal(|ui| {
                 stat(ui, "Speed", f.rpm.map(|r| format!("{r:.0} rpm")).unwrap_or_else(|| "—".into()), if f.stalled { RED() } else { TEXT() });
                 stat(ui, "Duty", format!("{:.0} %", f.duty), TEXT());
+                if !f.controllable {
+                    return;
+                }
                 stat(ui, "Target", f.target.map(|t| format!("{t:.0} %")).unwrap_or_else(|| "BIOS".into()), ACCENT());
                 stat(ui, "Sees", f.source_temp.map(|t| format!("{t:.1} °C")).unwrap_or_else(|| "—".into()), f.source_temp.map(temp_color).unwrap_or(DIM()));
                 stat(ui, "State", f.mode.clone(), MUTED());
@@ -501,6 +511,23 @@ impl App {
             if let Some(c) = s.calibration.as_ref().filter(|c| c.fan == f.id) {
                 ui.add_space(6.0);
                 progress(ui, c.progress, &c.phase);
+            }
+            if f.controllable {
+                ui.add_space(6.0);
+                row(ui, "Pump", "Hush never stops a pump: no zero RPM, nothing below the minimum, and calibration only measures above it", 44.0, |ui| {
+                    let mut pump = f.pump_floor.is_some();
+                    if toggle(ui, &mut pump).changed() {
+                        let id = f.id.clone();
+                        self.sh.edit_config(|c| c.fans.entry(id).or_default().pump = Some(pump));
+                    }
+                });
+                if f.pump_floor.is_some() {
+                    let mut min = info.pump_min.unwrap_or(PUMP_MIN_DEFAULT);
+                    if slider(ui, "Pump minimum", "Pumps differ: use the lowest duty your pump's maker allows. It applies in every profile.", &mut min, PUMP_MIN_LOWEST..=100.0, 1.0, PUMP_MIN_DEFAULT, |v| format!("{v:.0} %")) {
+                        let id = f.id.clone();
+                        self.sh.edit_config(|c| c.fans.entry(id).or_default().pump_min = Some(min));
+                    }
+                }
             }
             if f.overridden {
                 ui.add_space(6.0);
@@ -513,6 +540,17 @@ impl App {
                 });
             }
         });
+
+        if !f.controllable {
+            card(ui, "Control", |ui| {
+                let text = match &f.linked {
+                    Some(l) => format!("Linked to {l}: the board drives both headers together, so set {l} instead. The speed and duty above are this header's own readings."),
+                    None => "Read-only: Hush can show this header but not control it.".into(),
+                };
+                ui.label(RichText::new(text).font(reg(12.5)).color(MUTED()));
+            });
+            return;
+        }
 
         card(ui, "", |ui| {
             ui.horizontal(|ui| {
@@ -542,7 +580,7 @@ impl App {
                     }
                     let new = match kind.as_str() {
                         "BIOS" => FanMode::Bios,
-                        "Fixed" => FanMode::Fixed { duty: f.duty.round().max(30.0) },
+                        "Fixed" => FanMode::Fixed { duty: f.duty.round().max(30.0).max(f.pump_floor.unwrap_or(0.0)) },
                         _ => FanMode::Curve(self.stash.get(&key).cloned().unwrap_or_default()),
                     };
                     self.set_mode(profile, &f.id, new);
@@ -554,7 +592,9 @@ impl App {
                     ui.label(RichText::new("The motherboard's own Smart Fan curve drives this header (Hush only monitors it).").font(reg(12.5)).color(MUTED()));
                 }
                 FanMode::Fixed { mut duty } => {
-                    if slider(ui, "Duty", "Constant speed", &mut duty, 0.0..=100.0, 1.0, 50.0, |v| format!("{v:.0} %")) {
+                    let low = f.pump_floor.unwrap_or(0.0).min(99.0);
+                    duty = duty.max(low);
+                    if slider(ui, "Duty", "Constant speed", &mut duty, low..=100.0, 1.0, low.max(50.0), |v| format!("{v:.0} %")) {
                         self.set_mode(profile, &f.id, FanMode::Fixed { duty });
                     }
                     if let Some(c) = &calib {
@@ -576,20 +616,45 @@ impl App {
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if button(ui, I_COPY, "Apply to all fans", Kind::Ghost, None, 26.0)
-                                .on_hover_text("Copy this curve to every visible fan in this profile")
-                                .clicked()
-                            {
-                                let ids: Vec<String> = s.fans.iter().filter(|x| !x.hidden).map(|x| x.id.clone()).collect();
-                                let (pn, cc) = (profile.to_string(), c.clone());
-                                self.sh.edit_config(|cfg| {
-                                    if let Some(p) = cfg.profile_mut(&pn) {
-                                        for id in ids {
-                                            p.fans.insert(id, FanMode::Curve(cc.clone()));
+                            let r = button(ui, I_COPY, "Copy to…", Kind::Ghost, None, 26.0).on_hover_text("Copy this curve to the fans you pick, in this profile");
+                            if r.clicked() {
+                                self.copy_to.clear();
+                            }
+                            let mut chosen = None;
+                            egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                                ui.set_min_width(180.0);
+                                for x in s.fans.iter().filter(|x| x.controllable && !x.hidden && x.id != f.id) {
+                                    let mut on = self.copy_to.contains(&x.id);
+                                    let hit = ui.horizontal(|ui| {
+                                        let t = toggle(ui, &mut on).changed();
+                                        let l = ui.add(egui::Label::new(RichText::new(&x.name).font(reg(12.5)).color(TEXT())).selectable(false).sense(Sense::click()));
+                                        t || l.clicked()
+                                    });
+                                    if hit.inner {
+                                        match self.copy_to.iter().position(|id| id == &x.id) {
+                                            Some(i) => drop(self.copy_to.remove(i)),
+                                            None => self.copy_to.push(x.id.clone()),
                                         }
                                     }
+                                }
+                                ui.add_space(4.0);
+                                let n = self.copy_to.len();
+                                ui.add_enabled_ui(n > 0, |ui| {
+                                    if button(ui, "", &format!("Copy to {n} fan{}", if n == 1 { "" } else { "s" }), Kind::Primary, Some(180.0), 28.0).clicked() {
+                                        chosen = Some(self.copy_to.clone());
+                                        ui.close();
+                                    }
                                 });
-                                self.toast(format!("Curve copied to all fans in {profile}"));
+                            });
+                            if let Some(ids) = chosen {
+                                self.copy_curve(profile, &c, ids);
+                            }
+                            if button(ui, "", "Apply to all fans", Kind::Ghost, None, 26.0)
+                                .on_hover_text("Copy this curve to every visible fan in this profile. Pumps keep their own settings; use Copy to… for those.")
+                                .clicked()
+                            {
+                                let ids = s.fans.iter().filter(|x| !x.hidden && x.controllable && x.pump_floor.is_none()).map(|x| x.id.clone()).collect();
+                                self.copy_curve(profile, &c, ids);
                             }
                         });
                     });
@@ -621,7 +686,7 @@ impl App {
                         }
                     });
                     ui.add_space(4.0);
-                    let live = Live { temp: f.source_temp.filter(|_| profile == s.profile), duty: f.duty, target: f.target };
+                    let live = Live { temp: f.source_temp.filter(|_| profile == s.profile), duty: f.duty, target: f.target, pump_floor: f.pump_floor };
                     changed |= graph::curve_editor(ui, &format!("curve-{}", f.id), &mut c, &live, calib.as_ref(), 300.0);
                     ui.label(RichText::new("Drag points · double-click to add · right-click to remove · Shift for 0.5 steps").font(reg(11.0)).color(FAINT()));
 
@@ -654,10 +719,12 @@ impl App {
                                 ui.set_width(half);
                                 changed |= slider(ui, "Ramp up", "Max speed-up per second.", &mut c.ramp_up, 1.0..=100.0, 1.0, 25.0, |v| format!("{v:.0} %/s"));
                                 changed |= slider(ui, "Ramp down", "Max slow-down per second. Low values make fans fade out gently.", &mut c.ramp_down, 0.5..=50.0, 0.5, 5.0, |v| format!("{v:.1} %/s"));
-                                row(ui, "Zero RPM", "Let the fan stop when the curve asks for less than the threshold", 44.0, |ui| {
-                                    changed |= toggle(ui, &mut c.zero_rpm).changed();
-                                });
-                                if c.zero_rpm {
+                                if f.pump_floor.is_none() {
+                                    row(ui, "Zero RPM", "Let the fan stop when the curve asks for less than the threshold", 44.0, |ui| {
+                                        changed |= toggle(ui, &mut c.zero_rpm).changed();
+                                    });
+                                }
+                                if c.zero_rpm && f.pump_floor.is_none() {
                                     changed |= slider(ui, "Stop below", "Curve values under this stop the fan (restarts 5 % higher, with a kick-start).", &mut c.stop_below, 0.0..=50.0, 1.0, 15.0, |v| format!("{v:.0} %"));
                                 }
                             });
@@ -675,8 +742,10 @@ impl App {
             Some(c) => {
                 ui.horizontal(|ui| {
                     stat(ui, "Max", format!("{:.0} rpm", c.max_rpm), TEXT());
-                    stat(ui, "Stalls below", format!("{:.0} %", c.stop_duty), if c.stop_duty > 0.0 { AMBER() } else { DIM() });
-                    stat(ui, "Starts at", format!("{:.0} %", c.start_duty), TEXT());
+                    if f.pump_floor.is_none() {
+                        stat(ui, "Stalls below", format!("{:.0} %", c.stop_duty), if c.stop_duty > 0.0 { AMBER() } else { DIM() });
+                        stat(ui, "Starts at", format!("{:.0} %", c.start_duty), TEXT());
+                    }
                 });
                 graph::rpm_chart(ui, c, f.duty, 120.0);
             }
@@ -688,6 +757,18 @@ impl App {
                 );
             }
         });
+    }
+
+    fn copy_curve(&mut self, profile: &str, curve: &Curve, ids: Vec<String>) {
+        let n = ids.len();
+        self.sh.edit_config(|c| {
+            if let Some(p) = c.profile_mut(profile) {
+                for id in ids {
+                    p.fans.insert(id, FanMode::Curve(curve.clone()));
+                }
+            }
+        });
+        self.toast(format!("Curve copied to {n} fan{} in {profile}", if n == 1 { "" } else { "s" }));
     }
 
     fn set_mode(&self, profile: &str, fan: &str, m: FanMode) {
@@ -1021,7 +1102,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(if *ok { I_CHECK } else { I_WARN }).font(icon(12.0)).color(if *ok { GREEN() } else { AMBER() }));
                     ui.label(RichText::new(n).font(semi(12.5)).color(TEXT()));
-                    ui.label(RichText::new(d).font(reg(12.0)).color(DIM()));
+                    ui.add(egui::Label::new(RichText::new(d).font(reg(12.0)).color(DIM())).wrap());
                 });
             }
             if let Some(name) = &s.nbfc_found {
@@ -1048,6 +1129,12 @@ impl App {
                     }
                 });
             }
+            row(ui, "DDR5 temperatures", "Reads the sensors on DDR5 modules over the SMBus. AMD boards only, and tested on one so far", 44.0, |ui| {
+                let mut v = st.ddr5_temps;
+                if toggle(ui, &mut v).changed() {
+                    self.sh.edit_config(|c| c.settings.ddr5_temps = v);
+                }
+            });
             ui.label(RichText::new("Driver: PawnIO (signed, sandboxed modules) · GPU fans are never touched, the graphics driver keeps them.").font(reg(11.5)).color(FAINT()));
         });
         card(ui, "Updates", |ui| {
@@ -1228,6 +1315,7 @@ fn fan_card(ui: &mut Ui, w: f32, f: &hushcore::engine::FanView, calib: Option<&h
     ui.painter().rect(rect, CornerRadius::same(14), if hov { CARD_HI() } else { CARD() }, Stroke::new(1.0, if f.stalled { RED() } else if hov { BORDER_HI() } else { BORDER() }), StrokeKind::Inside);
     let c = pos2(rect.left() + 44.0, rect.center().y + 2.0);
     let col = match f.mode.as_str() {
+        _ if !f.controllable => MUTED(),
         "BIOS" | "Paused" => MUTED(),
         "Boost" | "Critical" => AMBER(),
         "Calibrating" => VIOLET(),

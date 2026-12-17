@@ -25,6 +25,7 @@ pub const LPC_IO: &[u8] = include_bytes!("../../assets/pawnio/LpcIO.bin");
 pub const AMD_FAMILY_17: &[u8] = include_bytes!("../../assets/pawnio/AMDFamily17.bin");
 pub const INTEL_MSR: &[u8] = include_bytes!("../../assets/pawnio/IntelMSR.bin");
 pub const LPC_ACPI_EC: &[u8] = include_bytes!("../../assets/pawnio/LpcACPIEC.bin");
+pub const SMBUS_PIIX4: &[u8] = include_bytes!("../../assets/pawnio/SmbusPIIX4.bin");
 
 /// True when the PawnIO driver service is registered.
 pub fn installed() -> bool {
@@ -117,7 +118,7 @@ impl Module {
                 Some(&mut read),
                 None,
             )
-            .map_err(|e| format!("{name}: {}", e.message()))?;
+            .map_err(|e| format!("{name}: {} ({:#010x})", e.message(), e.code().0))?;
         }
         Ok(read as usize / 8)
     }
@@ -152,6 +153,7 @@ impl GlobalMutex {
     pub const ISA_BUS: &'static str = r"Global\Access_ISABUS.HTP.Method";
     pub const PCI: &'static str = r"Global\Access_PCI";
     pub const EC: &'static str = r"Global\Access_EC";
+    pub const SMBUS: &'static str = r"Global\Access_SMBUS.HTP.Method";
 
     pub fn open(name: &str) -> Option<Self> {
         unsafe {

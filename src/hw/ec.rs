@@ -263,7 +263,7 @@ const RPM_JUMP: f32 = 2500.0;
 const MAX_HELD: u8 = 2;
 
 /// Holds the previous sample while a reading jumps implausibly, until it repeats.
-fn deglitch(last: &mut Option<(f32, f32)>, held: &mut u8, duty: f32, rpm: f32) -> (f32, f32) {
+pub(super) fn deglitch(last: &mut Option<(f32, f32)>, held: &mut u8, duty: f32, rpm: f32) -> (f32, f32) {
     match *last {
         Some((d, r)) if (rpm - r).abs() > RPM_JUMP && *held < MAX_HELD => {
             *held += 1;

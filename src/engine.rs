@@ -60,6 +60,17 @@ pub struct FanView {
     pub overridden: bool,
     pub stalled: bool,
     pub hidden: bool,
+    /// The board's own name for the header ("CHA_FAN1"), whatever the user calls it.
+    #[serde(default)]
+    pub header: String,
+    #[serde(default)]
+    pub controllable: bool,
+    /// The header that drives this one.
+    #[serde(default)]
+    pub linked: Option<String>,
+    /// Lowest duty Hush sends, for pumps. `None` = an ordinary fan, which may stop.
+    #[serde(default)]
+    pub pump_floor: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -207,6 +218,13 @@ struct CalRun {
     phase: CalPhase,
     samples: Vec<f32>,
     result: Calibration,
+    /// Pumps are only measured down to here, never stopped.
+    floor: Option<f32>,
+}
+
+/// `step` if the sweep goes that low.
+fn sweep_step(step: usize, floor: Option<f32>) -> Option<usize> {
+    SWEEP.get(step).filter(|&&d| d >= floor.unwrap_or(0.0)).map(|_| step)
 }
 
 pub struct Engine {
@@ -314,6 +332,7 @@ impl Engine {
             last = now;
 
             self.sync_config(now);
+            self.hub.enable_ddr5(self.cfg.settings.ddr5_temps);
             self.hub.read(&mut sensors, &mut fans, &mut extra);
             self.adopt(&fans);
             self.auto.evaluate(&self.cfg, &sensors, self.pinned.as_deref());
@@ -525,6 +544,7 @@ impl Engine {
         for f in fans {
             let info = self.cfg.fans.get(&f.id).cloned().unwrap_or_default();
             let calib = info.calibration.clone();
+            let pump_floor = info.pump_floor(f.pump).filter(|_| f.controllable);
             let (mode, overridden) = if f.controllable { self.mode_for(&f.id) } else { (FanMode::Bios, false) };
             let ctl = self.ctl.entry(f.id.clone()).or_default();
             let rpm = f.rpm.unwrap_or(0.0);
@@ -563,7 +583,7 @@ impl Engine {
                         ctl.eff_temp = Some(eff);
                         let mut d = c.eval(eff);
                         // Zero-RPM with its own hysteresis band.
-                        if c.zero_rpm {
+                        if c.zero_rpm && pump_floor.is_none() {
                             if d < c.stop_below || (ctl.stopped && d < c.stop_below + 5.0) {
                                 d = 0.0;
                             }
@@ -585,7 +605,7 @@ impl Engine {
 
             // 2. Global overrides.
             let forced = if !f.controllable {
-                mode_label = "Read-only".into();
+                mode_label = f.linked.as_ref().map_or("Read-only".into(), |l| format!("Linked to {l}"));
                 None
             } else if calibrating.as_deref() == Some(&f.id) {
                 mode_label = "Calibrating".into();
@@ -603,7 +623,9 @@ impl Engine {
                 None
             };
             let instant = forced.is_some() && !self.paused;
-            let target = if self.paused { None } else { forced.or(wanted) };
+            // Whatever asks for it (profile, override, calibration), a pump keeps running.
+            let keep = |d: Option<f32>| d.map(|d| d.max(pump_floor.unwrap_or(0.0)));
+            let target = if self.paused { None } else { keep(forced.or(wanted)) };
 
             // 3. Ramp limiting + start kick.
             let out = match target {
@@ -620,6 +642,7 @@ impl Engine {
                     Some(cur + step)
                 }
             };
+            let out = keep(out);
             let mut cmd = out;
             if let Some(o) = out {
                 let was_stopped = ctl.stopped || (ctl.out == Some(0.0));
@@ -676,13 +699,18 @@ impl Engine {
                 overridden,
                 stalled,
                 hidden: info.hidden,
+                header: f.default_name.clone(),
+                controllable: f.controllable,
+                linked: f.linked.clone(),
+                pump_floor,
             });
         }
         for a in new_alerts {
             self.alert(a);
         }
         for (id, e) in self.hub.set_many(&writes) {
-            self.alert(format!("{id}: {e}"));
+            let name = views.iter().find(|v: &&FanView| v.id == id).map_or(id.as_str(), |v| &v.name);
+            self.alert(format!("{name}: {e}"));
             if let Some(c) = self.ctl.get_mut(&id) {
                 c.written = None;
             }
@@ -693,15 +721,20 @@ impl Engine {
     fn step_calibration(&mut self, fans: &[hw::Fan], now: Instant) {
         if self.cal.is_none() {
             if let Some(f) = self.cal_queue.pop_front() {
-                if let Some(x) = fans.iter().find(|x| x.id == f && x.builtin && x.rpm.is_none()) {
-                    let name = self.cfg.fans.get(&x.id).map(|i| i.name_or(&x.default_name)).unwrap_or(x.default_name.clone());
+                let Some(x) = fans.iter().find(|x| x.id == f) else { return };
+                let info = self.cfg.fans.get(&x.id).cloned().unwrap_or_default();
+                let name = info.name_or(&x.default_name);
+                if !x.controllable {
+                    self.alert(format!("{name}: read-only, nothing to calibrate"));
+                } else if x.builtin && x.rpm.is_none() {
                     self.alert(format!("{name}: no tachometer, nothing to calibrate"));
-                } else if fans.iter().any(|x| x.id == f) {
+                } else {
                     self.cal = Some(CalRun {
                         fan: f,
                         phase: CalPhase::Max { until: now + Duration::from_secs(8) },
                         samples: Vec::new(),
                         result: Calibration::default(),
+                        floor: info.pump_floor(x.pump),
                     });
                 }
             }
@@ -725,24 +758,27 @@ impl Engine {
                 run.samples.clear();
                 if run.result.max_rpm < 100.0 {
                     done = true; // no tachometer / nothing connected
+                } else if let Some(step) = sweep_step(0, run.floor) {
+                    run.phase = CalPhase::Sweep { step, until: now + step_s };
                 } else {
-                    run.phase = CalPhase::Sweep { step: 0, until: now + step_s };
+                    done = true;
                 }
             }
             CalPhase::Sweep { step, until } if now >= until => {
                 let r = settled(&run.samples);
                 run.samples.clear();
                 run.result.table.push([SWEEP[step], r]);
-                if r < 50.0 || step + 1 == SWEEP.len() {
+                let next = sweep_step(step + 1, run.floor);
+                if r < 50.0 || next.is_none() {
                     run.result.stop_duty = if r < 50.0 { SWEEP[step.saturating_sub(1)].min(SWEEP[step] + 3.0) } else { 0.0 };
-                    if r < 50.0 {
+                    if r < 50.0 && run.floor.is_none() {
                         run.phase = CalPhase::Start { duty: SWEEP[step], until: now + step_s };
                     } else {
                         run.result.start_duty = 0.0;
                         done = true;
                     }
-                } else {
-                    run.phase = CalPhase::Sweep { step: step + 1, until: now + step_s };
+                } else if let Some(step) = next {
+                    run.phase = CalPhase::Sweep { step, until: now + step_s };
                 }
             }
             CalPhase::Start { duty, until } if now >= until => {
@@ -761,8 +797,12 @@ impl Engine {
             let run = self.cal.take().unwrap();
             let id = run.fan.clone();
             let has_fan = run.result.max_rpm >= 100.0;
-            let builtin = fans.iter().any(|f| f.id == id && f.builtin);
-            let name = self.cfg.fans.get(&id).map(|f| f.name_or(&id)).unwrap_or(id.clone());
+            let pump = run.floor.is_some();
+            let fan = fans.iter().find(|f| f.id == id);
+            // Laptop fans and pumps are real even when they report no speed.
+            let builtin = pump || fan.is_some_and(|f| f.builtin);
+            let header = fan.map_or(id.as_str(), |f| &f.default_name);
+            let name = self.cfg.fans.get(&id).map(|f| f.name_or(header)).unwrap_or(header.into());
             self.edit_cfg(|c| {
                 let e = c.fans.entry(id.clone()).or_default();
                 e.calibration = has_fan.then_some(run.result.clone());
@@ -774,7 +814,10 @@ impl Engine {
                 c.written = None;
                 c.out = None;
             }
-            self.alert(if has_fan {
+            self.alert(if has_fan && pump {
+                let low = run.result.table.last().copied().unwrap_or_default();
+                format!("{name} measured: max {:.0} RPM · {:.0} RPM at {:.0} %", run.result.max_rpm, low[1], low[0])
+            } else if has_fan {
                 format!(
                     "{name} calibrated: max {:.0} RPM · stops below {:.0} % · starts at {:.0} %",
                     run.result.max_rpm, run.result.stop_duty, run.result.start_duty
@@ -805,6 +848,7 @@ impl Engine {
         } else if let Some(l) = &self.nbfc {
             backends.push(backend("NBFC", &nbfc::describe(l)));
         }
+        backends.extend(self.hub.extra_backends());
         let nbfc_found = self.nbfc.as_ref().filter(|_| !hw::ec::config_path().exists()).and_then(|l| l.usable().map(String::from));
         let nbfc_tested = nbfc_found.is_some() && self.nbfc.as_ref().is_some_and(|l| l.tested);
         let sensors_v: Vec<SensorView> = sensors
@@ -881,5 +925,19 @@ impl CalRun {
 impl crate::config::FanInfo {
     pub fn name_or(&self, default: &str) -> String {
         if self.name.trim().is_empty() { default.to_string() } else { self.name.trim().to_string() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pump_calibration_never_goes_below_the_minimum() {
+        let sweep = |floor| (0..).map_while(|i| sweep_step(i, floor)).map(|i| SWEEP[i]).collect::<Vec<_>>();
+        assert_eq!(sweep(None), SWEEP);
+        assert_eq!(sweep(Some(40.0)), [90.0, 80.0, 70.0, 60.0, 50.0, 40.0]);
+        assert_eq!(sweep(Some(45.0)), [90.0, 80.0, 70.0, 60.0, 50.0]);
+        assert!(sweep(Some(95.0)).is_empty());
     }
 }

@@ -181,6 +181,27 @@ pub struct FanInfo {
     pub name: String,
     pub hidden: bool,
     pub calibration: Option<Calibration>,
+    /// Treat as a pump (never stopped, kept above `pump_min`). `None` = what the board calls it.
+    pub pump: Option<bool>,
+    /// Lowest duty for a pump (%). Pumps differ, so this is the user's to set.
+    pub pump_min: Option<f32>,
+}
+
+/// Used until the user sets a minimum for their own pump.
+pub const PUMP_MIN_DEFAULT: f32 = 40.0;
+/// A pump minimum below this is not accepted.
+pub const PUMP_MIN_LOWEST: f32 = 10.0;
+
+impl FanInfo {
+    /// The duty a pump is never driven below; `None` for ordinary fans.
+    pub fn pump_floor(&self, pump_header: bool) -> Option<f32> {
+        if !self.pump.unwrap_or(pump_header) {
+            return None;
+        }
+        let min = self.pump_min.unwrap_or(PUMP_MIN_DEFAULT).clamp(PUMP_MIN_LOWEST, 100.0);
+        let stall = self.calibration.as_ref().map_or(0.0, |c| if c.stop_duty > 0.0 { c.stop_duty + 3.0 } else { 0.0 });
+        Some(min.max(stall).min(100.0))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -244,6 +265,8 @@ pub struct Settings {
     pub pinned_profile: Option<String>,
     /// Ask GitHub for a newer release at start and once a day. Nothing installs without a click.
     pub auto_update: bool,
+    /// Read DDR5 module temperatures over the SMBus (AMD). Off by default: not tested widely yet.
+    pub ddr5_temps: bool,
 }
 
 /// Window colours. `System` follows Windows' app mode (Settings → Personalization → Colors).
@@ -270,6 +293,7 @@ impl Default for Settings {
             theme: Theme::Dark,
             pinned_profile: None,
             auto_update: true,
+            ddr5_temps: false,
         }
     }
 }
@@ -391,4 +415,34 @@ pub fn parse_hm(s: &str) -> Option<u32> {
     let (h, m) = s.trim().split_once(':')?;
     let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
     (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pumps_have_a_floor_and_fans_do_not() {
+        let mut f = FanInfo::default();
+        assert_eq!(f.pump_floor(false), None);
+        assert_eq!(f.pump_floor(true), Some(PUMP_MIN_DEFAULT));
+        f.pump_min = Some(55.0);
+        assert_eq!(f.pump_floor(true), Some(55.0));
+        // Neither a hand-edited config nor a bad minimum can stop a pump.
+        f.pump_min = Some(0.0);
+        assert_eq!(f.pump_floor(true), Some(PUMP_MIN_LOWEST));
+        f.calibration = Some(Calibration { stop_duty: 20.0, ..Default::default() });
+        assert_eq!(f.pump_floor(true), Some(23.0));
+        // The user's choice beats the header name, both ways.
+        f.pump = Some(false);
+        assert_eq!(f.pump_floor(true), None);
+        f.pump = Some(true);
+        assert_eq!(f.pump_floor(false), Some(23.0));
+    }
+
+    #[test]
+    fn older_configs_still_load() {
+        let f: FanInfo = serde_json::from_str(r#"{"name":"Pump","hidden":false,"calibration":null}"#).unwrap();
+        assert_eq!((f.pump, f.pump_min), (None, None));
+    }
 }
