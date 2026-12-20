@@ -8,7 +8,7 @@ use hushcore::config::{Config, Curve, FanMode, Mix, PUMP_MIN_DEFAULT, PUMP_MIN_L
 use hushcore::engine::{Cmd, Shared, Snapshot};
 use hushcore::update::{self, State as UpdateState};
 use hushcore::winutil;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::Receiver;
@@ -48,6 +48,7 @@ pub struct App {
     tray: Option<Tray>,
     visible: Arc<AtomicBool>,
     hwnd: Arc<AtomicIsize>,
+    importer: super::fan_import::Importer,
     page: Page,
     allow_close: bool,
     pending_hide: u8,
@@ -57,6 +58,8 @@ pub struct App {
     advanced: bool,
     range_s: f64,
     fans_rpm: bool,
+    /// Chart visibility only. Keep recording, and forget the selection on Quit.
+    muted_temps: HashSet<String>,
     startup: bool,
     stash: HashMap<(String, String), Curve>,
     /// Fans ticked in "Copy to…".
@@ -71,6 +74,8 @@ pub struct App {
     spin: (f32, f32),
     /// The palette in use (light?) and when Windows' app mode was last read.
     light: bool,
+    welcome: super::welcome::Welcome,
+    previous_theme: Option<Theme>,
     theme_checked: Instant,
     /// "Later" on the update banner, until the next release turns up.
     update_snoozed: Option<String>,
@@ -102,6 +107,7 @@ impl App {
             tray: Tray::build(&names),
             visible,
             hwnd,
+            importer: Default::default(),
             page: Page::Overview,
             allow_close: false,
             pending_hide: if start_visible { 0 } else { 3 },
@@ -111,6 +117,7 @@ impl App {
             advanced: false,
             range_s: 300.0,
             fans_rpm: true,
+            muted_temps: HashSet::new(),
             startup: winutil::startup_enabled(),
             stash: HashMap::new(),
             copy_to: Vec::new(),
@@ -122,6 +129,8 @@ impl App {
             last_tray_sync: Instant::now() - Duration::from_secs(10),
             spin: (0.0, 0.0),
             light,
+            welcome: Default::default(),
+            previous_theme: None,
             theme_checked: Instant::now(),
             update_snoozed: None,
         }
@@ -237,13 +246,14 @@ impl App {
                 ui.label(RichText::new(title).font(semi(20.0)).color(TEXT()));
                 let sub = match &s.chip {
                     Some(c) => format!("{c} · profile {} · {}", s.profile, s.profile_reason.to_lowercase()),
+                    None if s.fans.iter().any(|f| f.gpu_limits.is_some()) => format!("NVIDIA · profile {}", s.profile),
                     None => "No fan controller detected".into(),
                 };
                 ui.label(RichText::new(sub).font(reg(11.5)).color(DIM()));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // Pause
-                let (ic, tip) = if s.paused { (I_PLAY, "Resume Hush control") } else { (I_PAUSE, "Pause — hand every fan to the BIOS") };
+                let (ic, tip) = if s.paused { (I_PLAY, "Resume Hush control") } else { (I_PAUSE, "Pause — hand every fan back to the BIOS and GPU driver") };
                 if button(ui, ic, "", if s.paused { Kind::Primary } else { Kind::Secondary }, Some(32.0), 32.0).on_hover_text(tip).clicked() {
                     self.sh.send(Cmd::Pause(!s.paused));
                 }
@@ -271,7 +281,7 @@ impl App {
                     Some((RED(), "Critical", true))
                 } else if s.paused {
                     Some((AMBER(), "Paused", false))
-                } else if s.chip.is_none() {
+                } else if s.chip.is_none() && !s.fans.iter().any(|f|f.gpu_limits.is_some()) {
                     Some((RED(), "No controller", false))
                 } else if s.calibration.is_some() {
                     Some((VIOLET(), "Calibrating", true))
@@ -291,8 +301,19 @@ impl App {
     // -----------------------------------------------------------------------------------------
 
     fn overview(&mut self, ui: &mut Ui, s: &Snapshot, cfg: &Config) {
-        if let Some((_, _, e)) = s.backends.iter().find(|(n, ok, _)| n == "Fans" && !ok) {
+        if let Some((_, _, e)) = s.backends.iter().find(|(n, ok, _)| n == "Fans" && !ok && !s.fans.iter().any(|f|f.gpu_limits.is_some())) {
             banner(ui, RED(), &format!("Fan controller unavailable: {e}"));
+        }
+        if !self.welcome.news.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("New: {}", self.welcome.news.join(", "))).font(reg(12.5)).color(TEXT()));
+                if button(ui, "", "Set up…", Kind::Secondary, None, 26.0).clicked() {
+                    self.welcome.open();
+                }
+                if button(ui, "", "Dismiss", Kind::Ghost, None, 26.0).clicked() {
+                    self.welcome.news.clear();
+                }
+            });
         }
         let hist = self.sh.history.read();
         let w = ui.available_width();
@@ -370,15 +391,23 @@ impl App {
                     }
                 });
             });
-            let temps: Vec<Series> = s
+            let mut temps: Vec<Series> = s
                 .sensors
                 .iter()
                 .filter(|x| !x.hidden && !x.id.starts_with("ccd"))
                 .enumerate()
                 .map(|(i, x)| Series { key: format!("t:{}", x.id), label: &x.name, color: SERIES()[i % SERIES().len()] })
                 .collect();
-            legend(ui, &temps);
-            graph::history_chart(ui, "temps", &hist, &temps, self.range_s, "°C", None, 190.0);
+            temperature_legend(ui, &temps, &mut self.muted_temps);
+            // Assign colours before filtering. The plot, autoscale and tooltip share this list.
+            let has_sensors = !temps.is_empty();
+            temps.retain(|line| !self.muted_temps.contains(&line.key));
+            if has_sensors && temps.is_empty() {
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 190.0), Sense::hover());
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Click a sensor above to show its history", reg(12.0), DIM());
+            } else {
+                graph::history_chart(ui, "temps", &hist, &temps, self.range_s, "°C", None, 190.0);
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 section(ui, "Fans");
@@ -429,7 +458,10 @@ impl App {
                     ui.painter().rect(rect, CornerRadius::same(10), fill, Stroke::new(1.0, if sel { BORDER_HI() } else { BORDER() }), StrokeKind::Inside);
                     let alpha = if f.hidden { 0.45 } else { 1.0 };
                     ui.painter().text(rect.min + vec2(14.0, 18.0), Align2::LEFT_CENTER, &f.name, semi(13.0), TEXT().gamma_multiply(alpha));
-                    let mode = if f.controllable { cfg.profile(&profile).and_then(|p| p.fans.get(&f.id)).map(|m| m.label()).unwrap_or("BIOS") } else { &f.mode };
+                    let mode = if f.controllable {
+                        cfg.profile(&profile).and_then(|p| p.fans.get(&f.id))
+                            .unwrap_or(&FanMode::Bios).label_for(f.gpu_limits.is_some())
+                    } else { f.mode.as_str() };
                     // The header's own name only adds something once the fan was renamed.
                     let sub = if f.name == f.header { mode.to_string() } else { format!("{} · {mode}", f.header) };
                     ui.painter().text(rect.min + vec2(14.0, 37.0), Align2::LEFT_CENTER, sub, reg(11.0), DIM().gamma_multiply(alpha));
@@ -446,11 +478,12 @@ impl App {
                     ui.label(RichText::new("Show hidden headers").font(reg(12.0)).color(MUTED()));
                 });
                 ui.add_space(8.0);
-                if button(ui, I_RULER, "Calibrate all fans", Kind::Secondary, Some(list_w), 32.0)
+                if s.fans.iter().any(|f| f.controllable && !f.hidden && f.gpu_limits.is_none())
+                    && button(ui, I_RULER, "Calibrate all fans", Kind::Secondary, Some(list_w), 32.0)
                     .on_hover_text("Measures each visible fan's max RPM and the duty where it stalls / starts (~90 s per fan). Other fans keep running normally. Pumps are only measured above their minimum.")
                     .clicked()
                 {
-                    let ids = s.fans.iter().filter(|f| !f.hidden && f.controllable).map(|f| f.id.clone()).collect();
+                    let ids = s.fans.iter().filter(|f| !f.hidden && f.controllable && f.gpu_limits.is_none()).map(|f| f.id.clone()).collect();
                     self.sh.send(Cmd::Calibrate(ids));
                 }
             });
@@ -491,7 +524,7 @@ impl App {
                         if button(ui, "", "Cancel", Kind::Danger, None, 30.0).clicked() {
                             self.sh.send(Cmd::CancelCalibration);
                         }
-                    } else if f.controllable && button(ui, I_RULER, "Calibrate", Kind::Secondary, None, 30.0).clicked() {
+                    } else if f.controllable && f.gpu_limits.is_none() && button(ui, I_RULER, "Calibrate", Kind::Secondary, None, 30.0).clicked() {
                         self.sh.send(Cmd::Calibrate(vec![f.id.clone()]));
                     }
                 });
@@ -504,7 +537,7 @@ impl App {
                 if !f.controllable {
                     return;
                 }
-                stat(ui, "Target", f.target.map(|t| format!("{t:.0} %")).unwrap_or_else(|| "BIOS".into()), ACCENT());
+                stat(ui, "Target", f.target.map(|t| format!("{t:.0} %")).unwrap_or_else(|| if f.gpu_limits.is_some() { "Driver".into() } else { "BIOS".into() }), ACCENT());
                 stat(ui, "Sees", f.source_temp.map(|t| format!("{t:.1} °C")).unwrap_or_else(|| "—".into()), f.source_temp.map(temp_color).unwrap_or(DIM()));
                 stat(ui, "State", f.mode.clone(), MUTED());
             });
@@ -512,7 +545,10 @@ impl App {
                 ui.add_space(6.0);
                 progress(ui, c.progress, &c.phase);
             }
-            if f.controllable {
+            if let Some([lo,hi]) = f.gpu_limits {
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("Runs at {lo}–{hi} %. At 0 % the NVIDIA driver takes over and decides whether the fan stops. From 85 °C Hush runs it at full speed.")).font(reg(12.0)).color(MUTED()));
+            } else if f.controllable {
                 ui.add_space(6.0);
                 row(ui, "Pump", "Hush never stops a pump: no zero RPM, nothing below the minimum, and calibration only measures above it", 44.0, |ui| {
                     let mut pump = f.pump_floor.is_some();
@@ -525,8 +561,9 @@ impl App {
                     let mut min = info.pump_min.unwrap_or(PUMP_MIN_DEFAULT);
                     if slider(ui, "Pump minimum", "Pumps differ: use the lowest duty your pump's maker allows. It applies in every profile.", &mut min, PUMP_MIN_LOWEST..=100.0, 1.0, PUMP_MIN_DEFAULT, |v| format!("{v:.0} %")) {
                         let id = f.id.clone();
-                        self.sh.edit_config(|c| c.fans.entry(id).or_default().pump_min = Some(min));
+                        self.sh.edit_config(|c| c.set_pump_min(&id, min));
                     }
+                    ui.label(RichText::new(format!("Check the maker's specification. Calibration runs this pump between 100 % and {min:.0} %, never lower.")).font(reg(11.5)).color(FAINT()));
                 }
             }
             if f.overridden {
@@ -571,17 +608,32 @@ impl App {
             ui.horizontal(|ui| {
                 section(ui, "Mode");
                 ui.add_space(14.0);
-                let mut kind = mode.label().to_string();
-                let opts = [("BIOS".to_string(), "BIOS"), ("Fixed".to_string(), "Fixed"), ("Curve".to_string(), "Smart curve")];
+                let gpu = f.gpu_limits.is_some();
+                let mut kind = mode.label_for(gpu).to_string();
+                let automatic = FanMode::Bios.label_for(gpu);
+                let opts = [(automatic.to_string(), automatic), ("Fixed".to_string(), "Fixed"), ("Curve".to_string(), "Smart curve")];
                 if segmented(ui, ("mode", &f.id), &mut kind, &opts, 330.0) {
                     let key = (profile.to_string(), f.id.clone());
                     if let FanMode::Curve(c) = &mode {
                         self.stash.insert(key.clone(), c.clone());
                     }
                     let new = match kind.as_str() {
-                        "BIOS" => FanMode::Bios,
-                        "Fixed" => FanMode::Fixed { duty: f.duty.round().max(30.0).max(f.pump_floor.unwrap_or(0.0)) },
-                        _ => FanMode::Curve(self.stash.get(&key).cloned().unwrap_or_default()),
+                        "BIOS" | "Driver" => FanMode::Bios,
+                        "Fixed" => FanMode::Fixed { duty: match f.gpu_limits {
+                            Some([lo,hi]) if f.duty>0.0=>f.duty.round().clamp(lo as f32,hi as f32),
+                            Some(_)=>0.0,
+                            None=>f.duty.round().max(30.0).max(f.pump_floor.unwrap_or(0.0))
+                        } },
+                        _ => FanMode::Curve(self.stash.get(&key).cloned().unwrap_or_else(|| {
+                            let mut c = Curve::default();
+                            if let Some([lo,_])=f.gpu_limits {
+                                c.source.sensors=vec!["gpu".into()];
+                                c.min_duty=0.;
+                                c.stop_below=lo as f32;
+                                c.zero_rpm=true;
+                            }
+                            c
+                        })),
                     };
                     self.set_mode(profile, &f.id, new);
                 }
@@ -589,12 +641,17 @@ impl App {
             ui.add_space(8.0);
             match mode.clone() {
                 FanMode::Bios => {
-                    ui.label(RichText::new("The motherboard's own Smart Fan curve drives this header (Hush only monitors it).").font(reg(12.5)).color(MUTED()));
+                    ui.label(RichText::new(if f.gpu_limits.is_some() { "The NVIDIA driver controls this fan." } else { "The motherboard's own Smart Fan curve drives this header (Hush only monitors it)." }).font(reg(12.5)).color(MUTED()));
                 }
                 FanMode::Fixed { mut duty } => {
-                    let low = f.pump_floor.unwrap_or(0.0).min(99.0);
-                    duty = duty.max(low);
-                    if slider(ui, "Duty", "Constant speed", &mut duty, low..=100.0, 1.0, low.max(50.0), |v| format!("{v:.0} %")) {
+                    let changed=if let Some([lo,hi])=f.gpu_limits {
+                        gpu_slider(ui,"Duty",&mut duty,lo,hi)
+                    }else{
+                        let low=f.pump_floor.unwrap_or(0.).min(99.);
+                        duty=duty.max(low);
+                        slider(ui, "Duty", "Constant speed", &mut duty, low..=100.0, 1.0, low.max(50.0), |v| format!("{v:.0} %"))
+                    };
+                    if changed {
                         self.set_mode(profile, &f.id, FanMode::Fixed { duty });
                     }
                     if let Some(c) = &calib {
@@ -605,12 +662,21 @@ impl App {
                 }
                 FanMode::Curve(mut c) => {
                     let mut changed = false;
+                    if let Some([lo,hi])=f.gpu_limits {
+                        c.stop_below=c.stop_below.clamp(lo as f32,hi as f32);
+                        if c.min_duty>0. {c.min_duty=c.min_duty.clamp(lo as f32,hi as f32);}
+                    }
                     // Presets + copy.
                     ui.horizontal(|ui| {
                         for (p, n) in [(Preset::Silent, "Silent"), (Preset::Balanced, "Balanced"), (Preset::Performance, "Performance")] {
                             if button(ui, "", n, Kind::Ghost, None, 26.0).on_hover_text("Load preset points & tuning (keeps the sensor choice)").clicked() {
                                 let src = c.source.clone();
                                 c = Curve::preset(p);
+                                if let Some([lo,_])=f.gpu_limits {
+                                    c.min_duty=0.;
+                                    c.zero_rpm=true;
+                                    c.stop_below=lo as f32;
+                                }
                                 c.source = src;
                                 changed = true;
                             }
@@ -623,7 +689,7 @@ impl App {
                             let mut chosen = None;
                             egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                                 ui.set_min_width(180.0);
-                                for x in s.fans.iter().filter(|x| x.controllable && !x.hidden && x.id != f.id) {
+                                for x in s.fans.iter().filter(|x| x.controllable && !x.hidden && x.id != f.id && x.gpu_limits.is_some() == f.gpu_limits.is_some()) {
                                     let mut on = self.copy_to.contains(&x.id);
                                     let hit = ui.horizontal(|ui| {
                                         let t = toggle(ui, &mut on).changed();
@@ -638,6 +704,7 @@ impl App {
                                     }
                                 }
                                 ui.add_space(4.0);
+                                self.copy_to.retain(|id| s.fan(id).is_some_and(|x| x.id != f.id && x.controllable && !x.hidden && x.gpu_limits.is_some() == f.gpu_limits.is_some()));
                                 let n = self.copy_to.len();
                                 ui.add_enabled_ui(n > 0, |ui| {
                                     if button(ui, "", &format!("Copy to {n} fan{}", if n == 1 { "" } else { "s" }), Kind::Primary, Some(180.0), 28.0).clicked() {
@@ -649,11 +716,11 @@ impl App {
                             if let Some(ids) = chosen {
                                 self.copy_curve(profile, &c, ids);
                             }
-                            if button(ui, "", "Apply to all fans", Kind::Ghost, None, 26.0)
-                                .on_hover_text("Copy this curve to every visible fan in this profile. Pumps keep their own settings; use Copy to… for those.")
+                            if button(ui, "", if f.gpu_limits.is_some() { "Apply to GPU fans" } else { "Apply to all fans" }, Kind::Ghost, None, 26.0)
+                                .on_hover_text("Copy within this group only. GPU and motherboard fans are kept separate. Pumps are excluded.")
                                 .clicked()
                             {
-                                let ids = s.fans.iter().filter(|x| !x.hidden && x.controllable && x.pump_floor.is_none()).map(|x| x.id.clone()).collect();
+                                let ids = s.fans.iter().filter(|x| !x.hidden && x.controllable && x.pump_floor.is_none() && x.gpu_limits.is_some() == f.gpu_limits.is_some()).map(|x| x.id.clone()).collect();
                                 self.copy_curve(profile, &c, ids);
                             }
                         });
@@ -686,7 +753,7 @@ impl App {
                         }
                     });
                     ui.add_space(4.0);
-                    let live = Live { temp: f.source_temp.filter(|_| profile == s.profile), duty: f.duty, target: f.target, pump_floor: f.pump_floor };
+                    let live = Live { temp: f.source_temp.filter(|_| profile == s.profile), duty: f.duty, target: f.target, pump_floor: f.pump_floor, gpu_min:f.gpu_limits.map(|r|r[0] as f32) };
                     changed |= graph::curve_editor(ui, &format!("curve-{}", f.id), &mut c, &live, calib.as_ref(), 300.0);
                     ui.label(RichText::new("Drag points · double-click to add · right-click to remove · Shift for 0.5 steps").font(reg(11.0)).color(FAINT()));
 
@@ -713,19 +780,31 @@ impl App {
                                 changed |= slider(ui, "Hysteresis", "Temperature must drop this far before the fan slows down. Stops hunting around a point.", &mut c.hysteresis, 0.0..=10.0, 0.5, 3.0, |v| format!("{v:.1} °C"));
                                 changed |= slider(ui, "Smoothing", "Time constant of the temperature filter. CPU temperatures spike a lot; 3–6 s keeps fans calm.", &mut c.smoothing, 0.0..=20.0, 0.5, 4.0, |v| format!("{v:.1} s"));
                                 changed |= slider(ui, "Look-ahead", "Extrapolates rising temperatures so fans spin up before heat soaks in.", &mut c.lookahead, 0.0..=10.0, 0.5, 3.0, |v| format!("{v:.1} s"));
-                                changed |= slider(ui, "Minimum duty", "Never run slower than this while spinning.", &mut c.min_duty, 0.0..=60.0, 1.0, 20.0, |v| format!("{v:.0} %"));
+                                if let Some([lo,hi])=f.gpu_limits {
+                                    changed |= gpu_slider(ui,"Minimum duty",&mut c.min_duty,lo,hi);
+                                } else if let Some(floor) = f.pump_floor {
+                                    let low = floor.min(99.0);
+                                    c.min_duty = c.min_duty.max(low);
+                                    changed |= slider(ui, "Minimum duty", "Starts at the pump minimum above. Raise it to keep the pump faster in this profile.", &mut c.min_duty, low..=100.0, 1.0, low, |v| format!("{v:.0} %"));
+                                } else {
+                                    changed |= slider(ui, "Minimum duty", "Never run slower than this while spinning.", &mut c.min_duty, 0.0..=60.0, 1.0, 20.0, |v| format!("{v:.0} %"));
+                                }
                             });
                             ui.vertical(|ui| {
                                 ui.set_width(half);
                                 changed |= slider(ui, "Ramp up", "Max speed-up per second.", &mut c.ramp_up, 1.0..=100.0, 1.0, 25.0, |v| format!("{v:.0} %/s"));
                                 changed |= slider(ui, "Ramp down", "Max slow-down per second. Low values make fans fade out gently.", &mut c.ramp_down, 0.5..=50.0, 0.5, 5.0, |v| format!("{v:.1} %/s"));
                                 if f.pump_floor.is_none() {
-                                    row(ui, "Zero RPM", "Let the fan stop when the curve asks for less than the threshold", 44.0, |ui| {
+                                    row(ui, "Zero RPM", if f.gpu_limits.is_some() { "Below the threshold the driver takes over and may stop the fan" } else { "Let the fan stop when the curve asks for less than the threshold" }, 44.0, |ui| {
                                         changed |= toggle(ui, &mut c.zero_rpm).changed();
                                     });
                                 }
                                 if c.zero_rpm && f.pump_floor.is_none() {
-                                    changed |= slider(ui, "Stop below", "Curve values under this stop the fan (restarts 5 % higher, with a kick-start).", &mut c.stop_below, 0.0..=50.0, 1.0, 15.0, |v| format!("{v:.0} %"));
+                                    if let Some([lo,hi])=f.gpu_limits {
+                                        changed |= slider(ui,"Stop below","Below this duty the driver decides whether to stop. Manual control resumes at the threshold.",&mut c.stop_below,lo as f32..=hi as f32,1.,lo as f32,|v|format!("{v:.0} %"));
+                                    } else {
+                                        changed |= slider(ui, "Stop below", "Curve values under this stop the fan (restarts 5 % higher, with a kick-start).", &mut c.stop_below, 0.0..=50.0, 1.0, 15.0, |v| format!("{v:.0} %"));
+                                    }
                                 }
                             });
                         });
@@ -738,6 +817,7 @@ impl App {
             }
         });
 
+        if f.gpu_limits.is_some() { return; }
         card(ui, "Response", |ui| match &calib {
             Some(c) => {
                 ui.horizontal(|ui| {
@@ -903,7 +983,7 @@ impl App {
                         });
                         self.sh.send(Cmd::SetProfile(None));
                     }
-                    let modes: Vec<String> = s.fans.iter().filter(|f| !f.hidden).map(|f| p.fans.get(&f.id).map(|m| m.label()).unwrap_or("BIOS").to_string()).collect();
+                    let modes: Vec<String> = s.fans.iter().filter(|f| !f.hidden).map(|f| p.fans.get(&f.id).unwrap_or(&FanMode::Bios).label_for(f.gpu_limits.is_some()).to_string()).collect();
                     ui.label(RichText::new(modes.join(" · ")).font(reg(11.5)).color(DIM()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if cfg.profiles.len() > 1 && button(ui, I_DELETE, "", Kind::Ghost, Some(28.0), 28.0).on_hover_text("Delete profile").clicked() {
@@ -1009,13 +1089,7 @@ impl App {
     fn settings(&mut self, ui: &mut Ui, s: &Snapshot, cfg: &Config) {
         let st = cfg.settings.clone();
         card(ui, "General", |ui| {
-            row(ui, "Theme", "System follows Windows' light / dark app mode", 240.0, |ui| {
-                let mut t = st.theme;
-                if segmented(ui, "theme", &mut t, &[(Theme::System, "System"), (Theme::Dark, "Dark"), (Theme::Light, "Light")], 230.0) {
-                    self.sh.edit_config(|c| c.settings.theme = t);
-                    self.theme_checked = Instant::now() - Duration::from_secs(10);
-                }
-            });
+            super::welcome::theme_row(ui, &self.sh, st.theme);
             row(ui, "Start with Windows", "Runs elevated at logon through Task Scheduler — no UAC prompt", 44.0, |ui| {
                 let mut on = self.startup;
                 if toggle(ui, &mut on).changed() {
@@ -1052,7 +1126,7 @@ impl App {
                 }
             });
             let mut crit = st.critical_temp;
-            if slider(ui, "Critical temperature", "Any CPU/GPU sensor at or above this sends every visible fan to 100 % until it drops 5 °C.", &mut crit, 70.0..=105.0, 1.0, 90.0, |v| format!("{v:.0} °C")) {
+            if slider(ui, "Critical temperature", "Any CPU/GPU sensor at or above this sends every visible fan to 100 % until it drops 5 °C. Graphics card fans only react to the GPU.", &mut crit, 70.0..=105.0, 1.0, 90.0, |v| format!("{v:.0} °C")) {
                 self.sh.edit_config(|c| c.settings.critical_temp = crit);
             }
             let mut fs = st.failsafe_duty;
@@ -1129,13 +1203,16 @@ impl App {
                     }
                 });
             }
-            row(ui, "DDR5 temperatures", "Reads the sensors on DDR5 modules over the SMBus. AMD boards only, and tested on one so far", 44.0, |ui| {
-                let mut v = st.ddr5_temps;
-                if toggle(ui, &mut v).changed() {
-                    self.sh.edit_config(|c| c.settings.ddr5_temps = v);
+            super::welcome::switches(ui, &self.sh, cfg, s);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if button(ui, "", "Set up hardware…", Kind::Secondary, None, 30.0).clicked() {
+                    self.welcome.open();
+                }
+                if button(ui, "", "Import Fan Control…", Kind::Secondary, None, 30.0).clicked() {
+                    self.importer.open(cfg);
                 }
             });
-            ui.label(RichText::new("Driver: PawnIO (signed, sandboxed modules) · GPU fans are never touched, the graphics driver keeps them.").font(reg(11.5)).color(FAINT()));
         });
         card(ui, "Updates", |ui| {
             row(ui, "Check for updates", "Asks GitHub for the latest release when Hush starts and once a day. Nothing installs until you click Update", 44.0, |ui| {
@@ -1199,7 +1276,7 @@ impl App {
             ui.label(RichText::new(r"Scripts can also talk JSON to \\.\pipe\hush directly (see README).").font(reg(11.5)).color(FAINT()));
         });
         card(ui, "", |ui| {
-            row(ui, "Exit Hush", "Every fan goes back to the BIOS Smart Fan curve", 170.0, |ui| {
+            row(ui, "Exit Hush", "Every fan goes back to the BIOS curve or the GPU driver", 170.0, |ui| {
                 if button(ui, I_POWER, "Exit & restore BIOS", Kind::Danger, None, 30.0).clicked() {
                     self.quit(ui.ctx());
                 }
@@ -1262,6 +1339,28 @@ fn banner(ui: &mut Ui, col: Color32, text: &str) {
         });
 }
 
+// Adjacent slider positions represent 0 and the NVML minimum. No unreachable steps.
+fn gpu_slider(ui: &mut Ui, label: &str, value: &mut f32, lo: u32, hi: u32) -> bool {
+    let decode = |slot: f32| {
+        if slot <= 0.0 { 0.0 } else { (slot + lo as f32 - 1.0).clamp(lo as f32, hi as f32) }
+    };
+    let mut slot = if *value <= 0.0 {
+        0.0
+    } else {
+        value.round().clamp(lo as f32, hi as f32) - lo as f32 + 1.0
+    };
+    let hint = if label == "Duty" {
+        format!("0% requests Zero RPM. The driver decides whether the fan stops. Manual range {lo}–{hi}%.")
+    } else {
+        format!("0% adds no extra floor. Use Zero RPM to request a stop. Manual range {lo}–{hi}%.")
+    };
+    let default = if label == "Duty" { 1.0 } else { 0.0 };
+    let changed = slider(ui, label, &hint, &mut slot, 0.0..=(hi - lo + 1) as f32, 1.0, default,
+        |v| format!("{:.0} %", decode(v)));
+    if changed { *value = decode(slot); }
+    changed
+}
+
 fn legend(ui: &mut Ui, series: &[Series]) {
     ui.horizontal_wrapped(|ui| {
         for s in series {
@@ -1269,6 +1368,35 @@ fn legend(ui: &mut Ui, series: &[Series]) {
             ui.painter().circle_filled(r.center(), 3.5, s.color);
             ui.label(RichText::new(s.label).font(reg(11.5)).color(MUTED()));
             ui.add_space(6.0);
+        }
+    });
+}
+
+fn temperature_legend(ui: &mut Ui, series: &[Series], muted: &mut HashSet<String>) {
+    ui.horizontal_wrapped(|ui| {
+        for line in series {
+            let width = text_w(ui, line.label, reg(11.5)) + 20.0;
+            let (r, resp) = ui.allocate_exact_size(vec2(width, 21.0), Sense::click());
+            let hovered = resp.hovered();
+            let hidden = muted.contains(&line.key);
+            let tip = if hidden { "Show on this chart" } else { "Hide on this chart" };
+            if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if !muted.remove(&line.key) {
+                    muted.insert(line.key.clone());
+                }
+            }
+            let hidden = muted.contains(&line.key);
+            let dot = pos2(r.left() + 5.0, r.center().y);
+            if hidden {
+                ui.painter().circle_stroke(dot, 3.5, Stroke::new(1.3, FAINT()));
+            } else {
+                ui.painter().circle_filled(dot, 3.5, line.color);
+            }
+            let color = if hidden { FAINT() } else if hovered { TEXT() } else { MUTED() };
+            ui.painter().text(dot + vec2(9.0, 0.0), Align2::LEFT_CENTER, line.label, reg(11.5), color);
+        }
+        if !muted.is_empty() && button(ui, "", "Show all", Kind::Ghost, None, 21.0).clicked() {
+            muted.clear();
         }
     });
 }
@@ -1316,7 +1444,7 @@ fn fan_card(ui: &mut Ui, w: f32, f: &hushcore::engine::FanView, calib: Option<&h
     let c = pos2(rect.left() + 44.0, rect.center().y + 2.0);
     let col = match f.mode.as_str() {
         _ if !f.controllable => MUTED(),
-        "BIOS" | "Paused" => MUTED(),
+        "BIOS" | "Driver" | "Paused" => MUTED(),
         "Boost" | "Critical" => AMBER(),
         "Calibrating" => VIOLET(),
         _ => ACCENT(),
@@ -1432,7 +1560,7 @@ impl App {
         let current = update::current_version();
         let (text, action) = match update::state() {
             UpdateState::Available { version } if self.update_snoozed.as_deref() != Some(version.as_str()) => {
-                (format!("Hush {version} is available (you have {current}). Updating takes a few seconds and keeps your settings; fans go to the BIOS while Hush restarts."), Some(version))
+                (format!("Hush {version} is available (you have {current}). Updating takes a few seconds and keeps your settings; fans return to firmware or driver control while Hush restarts."), Some(version))
             }
             UpdateState::Downloading { version, progress } => (format!("Downloading Hush {version}… {:.0} %  ·  Hush restarts by itself when it's done.", progress * 100.0), None),
             UpdateState::Ready { version } => (format!("Starting Hush {version}…"), None),
@@ -1468,7 +1596,8 @@ impl App {
     /// Follows the Theme setting, and Windows' app mode when it's `System` (read every 2 s).
     fn sync_theme(&mut self, ctx: &egui::Context) {
         let theme = self.sh.config.read().settings.theme;
-        if theme == Theme::System && self.theme_checked.elapsed() < Duration::from_secs(2) && self.light == is_light() {
+        let unchanged = self.previous_theme.replace(theme) == Some(theme);
+        if unchanged && theme == Theme::System && self.theme_checked.elapsed() < Duration::from_secs(2) && self.light == is_light() {
             return;
         }
         self.theme_checked = Instant::now();
@@ -1551,6 +1680,12 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if self.importer.is_open() {
+            self.importer.show(ui, &self.sh, self.hwnd.load(Ordering::Acquire));
+            self.edit_profile = None;
+            self.stash.clear();
+            return;
+        }
         let ctx = ui.ctx().clone();
         if !ctx.egui_wants_keyboard_input() {
             ctx.input(|i| {
@@ -1564,6 +1699,13 @@ impl eframe::App for App {
         let snap = self.sh.snapshot();
         let cfg = self.sh.config.read().clone();
 
+        self.welcome.check(&ctx, &self.sh, &cfg, &snap);
+        if self.welcome.is_open() {
+            if let Some(super::welcome::Action::Import) = self.welcome.show(ui, &self.sh, &cfg, &snap) {
+                self.importer.open(&cfg);
+            }
+            return;
+        }
         egui::Panel::left("nav")
             .exact_size(66.0)
             .resizable(false)

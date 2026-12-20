@@ -201,6 +201,7 @@ pub struct Live {
     pub target: Option<f32>,
     /// Set for pumps: the curve never goes below this.
     pub pump_floor: Option<f32>,
+    pub gpu_min: Option<f32>,
 }
 
 /// Drag points · double-click to add · right-click to remove. Returns true on edit.
@@ -232,13 +233,19 @@ pub fn curve_editor(ui: &mut Ui, id: &str, curve: &mut Curve, live: &Live, calib
     }
 
     // Zero-RPM band / floor.
+    let gpu_min = live.gpu_min.unwrap_or(0.0);
+    let snap_gpu = |d: f32, zero: bool| {
+        if gpu_min > 0.0 && d < gpu_min {
+            if zero && d < gpu_min / 2.0 { 0.0 } else { gpu_min }
+        } else { d }
+    };
     if curve.zero_rpm && live.pump_floor.is_none() {
         let r = Rect::from_min_max(pos2(plot.left(), y_of(curve.stop_below)), plot.max);
         p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(96, 165, 250, 10));
-        p.text(pos2(plot.right() - 6.0, y_of(curve.stop_below) - 8.0), Align2::RIGHT_CENTER, "fan stops below", reg(10.0), BLUE().gamma_multiply(0.8));
+        p.text(pos2(plot.right() - 6.0, y_of(curve.stop_below) - 8.0), Align2::RIGHT_CENTER, if live.gpu_min.is_some() { format!("Zero RPM · {:.0}%", curve.stop_below) } else { "fan stops below".to_owned() }, reg(10.0), BLUE().gamma_multiply(0.8));
         dashed_h(&p, plot, y_of(curve.stop_below), BLUE().gamma_multiply(0.5));
     } else {
-        let floor = curve.min_duty.max(calib.map_or(0.0, |c| c.stop_duty + 3.0)).max(live.pump_floor.unwrap_or(0.0));
+        let floor = curve.min_duty.max(gpu_min).max(calib.map_or(0.0, |c| c.stop_duty + 3.0)).max(live.pump_floor.unwrap_or(0.0));
         dashed_h(&p, plot, y_of(floor), FAINT());
         p.text(pos2(plot.right() - 6.0, y_of(floor) - 8.0), Align2::RIGHT_CENTER, format!("floor {floor:.0}%"), reg(10.0), DIM());
     }
@@ -271,7 +278,7 @@ pub fn curve_editor(ui: &mut Ui, id: &str, curve: &mut Curve, live: &Live, calib
             let lo_t = if i > 0 { curve.points[i - 1][0] + 1.0 } else { T_MIN };
             let hi_t = if i + 1 < curve.points.len() { curve.points[i + 1][0] - 1.0 } else { T_MAX };
             let nt = snap(t_of(pp.x)).clamp(lo_t, hi_t.max(lo_t));
-            let nd = snap(d_of(pp.y));
+            let nd = snap_gpu(snap(d_of(pp.y)), curve.zero_rpm);
             if curve.points[i] != [nt, nd] {
                 curve.points[i] = [nt, nd];
                 changed = true;
@@ -294,7 +301,7 @@ pub fn curve_editor(ui: &mut Ui, id: &str, curve: &mut Curve, live: &Live, calib
             if nearest(pp, &curve.points).is_none() && curve.points.len() < 12 {
                 let t = t_of(pp.x).round();
                 if !curve.points.iter().any(|q| (q[0] - t).abs() < 1.0) {
-                    curve.points.push([t, d_of(pp.y).round()]);
+                    curve.points.push([t, snap_gpu(d_of(pp.y).round(),curve.zero_rpm)]);
                     curve.sort();
                     changed = true;
                 }
@@ -327,12 +334,13 @@ pub fn curve_editor(ui: &mut Ui, id: &str, curve: &mut Curve, live: &Live, calib
         let x = x_of(t.clamp(T_MIN, T_MAX));
         dashed_v(&p, plot, x, temp_color(t).gamma_multiply(0.7));
         let d = live.target.unwrap_or(live.duty);
-        let pt = pos2(x, y_of(curve.eval(t)));
+        let zero_target = live.gpu_min.is_some() && live.target == Some(0.0);
+        let pt = pos2(x, y_of(if zero_target { 0.0 } else { curve.eval(t) }));
         let pulse = (ui.input(|i| i.time) as f32 * 2.0).sin() * 0.5 + 0.5;
         p.circle_filled(pt, 6.0 + pulse * 4.0, ACCENT().gamma_multiply(0.15));
         p.circle_filled(pt, 4.5, ACCENT());
         p.circle_filled(pos2(x, y_of(live.duty)), 3.0, TEXT());
-        let label = format!("{t:.1}°C → {d:.0}%");
+        let label = if live.gpu_min.is_some() && live.target.is_none() { format!("{t:.1}°C → Driver") } else { format!("{t:.1}°C → {d:.0}%") };
         let lx = if x + 120.0 < plot.right() { x + 8.0 } else { x - 8.0 };
         let al = if x + 120.0 < plot.right() { Align2::LEFT_TOP } else { Align2::RIGHT_TOP };
         p.text(pos2(lx, plot.top() + 6.0), al, label, mono(11.0), TEXT());

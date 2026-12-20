@@ -2,9 +2,11 @@
 //! `hush-app` — the elevated tray/GUI daemon that owns the fan controller.
 
 mod graph;
+mod fan_import;
 mod icon_draw;
 mod tray;
 mod ui;
+mod welcome;
 mod widgets;
 
 use eframe::egui;

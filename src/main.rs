@@ -27,7 +27,7 @@ enum Command {
     },
     /// Show profiles, pin one (`hush profile silent`) or return to automatic (`hush profile auto`)
     Profile { name: Option<String> },
-    /// Override a fan: a duty 0–100, `max`, `bios`, or a preset curve (`silent|balanced|performance`)
+    /// Override a fan: a duty 0–100, `max`, `bios` (GPU: `driver`), or a preset curve (`silent|balanced|performance`)
     Set { fan: String, value: String },
     /// Clear overrides (one fan, or all)
     Reset { fan: Option<String> },
@@ -36,7 +36,7 @@ enum Command {
         #[arg(default_value = "60")]
         seconds: String,
     },
-    /// Hand every fan back to the BIOS until `hush resume`
+    /// Return fans to firmware or driver control until `hush resume`
     Pause,
     /// Take control back after `hush pause`
     Resume,
@@ -61,7 +61,7 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
-    /// Exit Hush; every fan returns to BIOS control
+    /// Exit Hush and return fans to firmware or driver control
     Quit,
     /// Send a raw JSON request (see docs) and print the JSON reply
     Raw { json: String },
@@ -239,14 +239,14 @@ fn status(json: bool, watch: bool) {
 fn parse_mode(v: &str) -> FanMode {
     let l = v.trim().trim_end_matches('%').to_lowercase();
     match l.as_str() {
-        "bios" | "auto" => FanMode::Bios,
+        "bios" | "auto" | "driver" => FanMode::Bios,
         "max" | "full" => FanMode::Fixed { duty: 100.0 },
         "silent" => FanMode::Curve(Curve::preset(Preset::Silent)),
         "balanced" => FanMode::Curve(Curve::preset(Preset::Balanced)),
         "performance" | "perf" => FanMode::Curve(Curve::preset(Preset::Performance)),
         _ => match l.parse::<f32>() {
             Ok(d) if (0.0..=100.0).contains(&d) => FanMode::Fixed { duty: d },
-            _ => fail(&format!("'{v}' is not a duty (0–100), max, bios, silent, balanced or performance")),
+            _ => fail(&format!("'{v}' is not a duty (0–100), max, bios, driver, silent, balanced or performance")),
         },
     }
 }

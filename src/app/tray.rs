@@ -37,7 +37,7 @@ impl Tray {
             sub.append(it).ok()?;
         }
         let boost = MenuItem::new("Boost 60 s", true, None);
-        let pause = CheckMenuItem::new("Pause (BIOS control)", true, false, None);
+        let pause = CheckMenuItem::new("Pause (firmware / driver)", true, false, None);
         let exit = MenuItem::new("Exit Hush", true, None);
         let menu = Menu::new();
         menu.append_items(&[&open, &PredefinedMenuItem::separator(), &sub, &boost, &pause, &PredefinedMenuItem::separator(), &exit]).ok()?;

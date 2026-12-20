@@ -2,6 +2,7 @@
 //! Lives on the engine thread only, so no locking around register access.
 
 pub mod asus;
+mod boards;
 pub mod cpu;
 mod ddr5;
 pub mod ec;
@@ -11,6 +12,7 @@ pub mod ite;
 pub mod lpc;
 pub mod nbfc;
 pub mod nct;
+mod nvfan;
 pub mod pawnio;
 mod poll;
 mod storage;
@@ -45,6 +47,9 @@ pub struct Fan {
     /// always real, even while it sits at 0 RPM or has no tachometer at all.
     #[serde(default)]
     pub builtin: bool,
+    /// Graphics card fans: the manual duty range the driver accepts. 0 % hands the fan back to it.
+    #[serde(default)]
+    pub gpu_limits: Option<[u32; 2]>,
 }
 
 /// Firmware performance mode for platforms where the fans can't be driven directly
@@ -114,6 +119,10 @@ pub trait SuperIo {
     fn label(&self, i: usize) -> String {
         format!("Fan {}", i + 1)
     }
+    /// The labels were checked on this very board, so the imported names don't replace them.
+    fn verified_labels(&self) -> bool {
+        false
+    }
     fn controllable(&self, _i: usize) -> bool {
         true
     }
@@ -149,13 +158,30 @@ struct Board {
     prefix: String,
     last: Option<ChipReading>,
     failures: u32,
+    /// Header names for this motherboard from LibreHardwareMonitor.
+    names: Vec<Option<String>>,
+}
+
+impl Board {
+    fn header(&self, i: usize) -> String {
+        match self.names.get(i).cloned().flatten() {
+            Some(n) => n,
+            None if self.first == 0 => self.chip.label(i),
+            None => format!("Fan {}", self.first + i + 1),
+        }
+    }
 }
 
 pub struct Hub {
     boards: Vec<Board>,
     cpu: Option<cpu::CpuTemps>,
     gpus: Vec<gpu::Gpu>,
-    storage: poll::Poller,
+    nvfan: nvfan::Session,
+    /// NVIDIA fans that could be driven: count, lowest and highest manual duty.
+    pub nv_layout: Option<[u32; 3]>,
+    /// Model and layout the user's opt-in is tied to.
+    pub nv_key: String,
+    storage: Option<poll::Poller>,
     ddr5: Option<poll::Poller>,
     pub backends: Backends,
 }
@@ -207,7 +233,8 @@ fn detect_laptop(driver: bool, chips: &mut Vec<Box<dyn SuperIo>>, report: &mut V
 }
 
 fn describe(boards: &[Board]) -> String {
-    boards.iter().map(|b| format!("{} · {} headers", b.chip.name(), b.chip.fans())).collect::<Vec<_>>().join(" + ")
+    let names = |b: &Board| if b.names.is_empty() { "" } else { " · names from LibreHardwareMonitor" };
+    boards.iter().map(|b| format!("{} · {} headers{}", b.chip.name(), b.chip.fans(), names(b))).collect::<Vec<_>>().join(" + ")
 }
 
 impl Hub {
@@ -218,11 +245,13 @@ impl Hub {
             let (mut chips, mut report) = if driver { detect_chips() } else { (Vec::new(), vec!["PawnIO driver is not installed".to_string()]) };
             detect_laptop(driver, &mut chips, &mut report);
             let mut first = 0;
+            let product = lpc::board().1;
             let boards: Vec<Board> = chips
                 .into_iter()
                 .enumerate()
                 .map(|(i, chip)| {
-                    let b = Board { first, prefix: if i == 0 { "mb".into() } else { format!("mb{}", i + 1) }, chip, last: None, failures: 0 };
+                    let names = if chip.verified_labels() { None } else { boards::names(&product, &chip.name()) }.unwrap_or_default();
+                    let b = Board { names, first, prefix: if i == 0 { "mb".into() } else { format!("mb{}", i + 1) }, chip, last: None, failures: 0 };
                     first += b.chip.fans();
                     b
                 })
@@ -248,12 +277,28 @@ impl Hub {
         };
         let (gpus, gpu_s) = match gpu::Gpu::open_all() {
             Ok(g) => {
-                let d = format!("{} · temperature only, fans stay with the driver", g.iter().map(|g| g.describe()).collect::<Vec<_>>().join(", "));
+                let d = format!("{} · telemetry", g.iter().map(|g| g.describe()).collect::<Vec<_>>().join(", "));
                 (g, Ok(d))
             }
             Err(e) => (Vec::new(), Err(e)),
         };
-        Self { boards, cpu, gpus, storage: storage::start(), ddr5: None, backends: Backends { superio: sio, cpu: cpu_s, gpu: gpu_s } }
+        // Reads the fan count and limits, and hands back fans a killed Hush left in manual mode.
+        let nv_layout = gpus.first().filter(|g| g.uses_nvml()).and_then(|_| nvfan::Fans::open().ok()).map(|f| f.layout());
+        let nv_key = nv_layout.map(|[n, lo, hi]| format!("nvml/{}/{n}/{lo}/{hi}", gpus[0].name)).unwrap_or_default();
+        Self { boards, cpu, gpus, nvfan: nvfan::Session::default(), nv_layout, nv_key, storage: None, ddr5: None, backends: Backends { superio: sio, cpu: cpu_s, gpu: gpu_s } }
+    }
+
+    /// Why NVIDIA fan control is switched on but not active.
+    pub fn nv_fault(&self) -> Option<String> {
+        self.nvfan.status().filter(|(ok, _)| !ok).map(|(_, e)| e)
+    }
+
+    pub fn suspend_gpu(&mut self) {
+        self.nvfan.fail("GPU fan stall. Verify cooling before re-enabling.".into());
+    }
+
+    pub fn enable_nvfan(&mut self, on: bool) {
+        self.nvfan.toggle(on, self.gpus.first().is_some_and(gpu::Gpu::uses_nvml));
     }
 
     /// DDR5 temperatures go over the SMBus, so they are only read when asked for.
@@ -263,9 +308,16 @@ impl Hub {
         }
     }
 
+    pub fn enable_storage(&mut self, enabled: bool) {
+        if enabled != self.storage.is_some() {
+            self.storage = enabled.then(storage::start);
+        }
+    }
+
     /// Optional sensor sources for the hardware list: name, working, description.
     pub fn extra_backends(&self) -> Vec<(String, bool, String)> {
-        let mut v = vec![("Drives", self.storage.status())];
+        let mut v: Vec<_> = self.storage.iter().map(|d| ("Drives", d.status())).collect();
+        v.extend(self.nvfan.status().map(|s| ("GPU fans", s)));
         v.extend(self.ddr5.as_ref().map(|d| ("DDR5", d.status())));
         v.into_iter().map(|(n, (ok, text))| (n.to_string(), ok, text)).collect()
     }
@@ -300,7 +352,7 @@ impl Hub {
                 }
             }
         }
-        for s in self.storage.sensors().into_iter().chain(self.ddr5.iter().flat_map(|d| d.sensors())) {
+        for s in self.storage.iter().chain(&self.ddr5).flat_map(|d| d.sensors()) {
             push(&s.id, &s.name, &s.group, s.value);
         }
         let mut status: Option<Result<(), String>> = None;
@@ -337,7 +389,7 @@ impl Hub {
                     for i in 0..b.chip.fans() {
                         fans.push(Fan {
                             id: format!("fan{}", b.first + i + 1),
-                            default_name: if b.first == 0 { b.chip.label(i) } else { format!("Fan {}", b.first + i + 1) },
+                            default_name: b.header(i),
                             rpm: r.rpm.get(i).copied().flatten(),
                             duty: r.duty.get(i).copied().unwrap_or(0.0),
                             manual: b.chip.is_manual(i),
@@ -345,12 +397,14 @@ impl Hub {
                             linked: b.chip.linked(i),
                             pump: b.chip.label(i).to_ascii_lowercase().contains("pump"),
                             builtin: b.chip.builtin(),
+                            gpu_limits: None,
                         });
                     }
                 }
                 Err(e) => status = Some(Err(format!("{}: {e}", b.chip.name()))),
             }
         }
+        self.nvfan.poll(sensors, fans);
         match status {
             // Re-described every time: a laptop backend can drop to firmware modes at runtime.
             Some(Ok(())) => self.backends.superio = Ok(describe(&self.boards)),
@@ -375,6 +429,12 @@ impl Hub {
         let mut failed = Vec::new();
         let mut per: Vec<Vec<(usize, Option<f32>, &str)>> = (0..self.boards.len()).map(|_| Vec::new()).collect();
         for (id, d) in changes {
+            if id.starts_with("gpu.fan") {
+                if let Err(e) = self.nvfan.apply(id, *d) {
+                    failed.push((id.clone(), e));
+                }
+                continue;
+            }
             match self.locate(id) {
                 Ok((b, i)) => per[b].push((i, *d, id)),
                 Err(e) => failed.push((id.clone(), e)),
@@ -400,6 +460,12 @@ impl Hub {
     }
 
     pub fn restore_all(&mut self) {
+        for _ in 0..3 {
+            if self.nvfan.restore() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
         for b in &mut self.boards {
             b.chip.restore_all();
         }

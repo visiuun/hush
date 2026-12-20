@@ -1,7 +1,7 @@
 //! Persistent configuration: fans, profiles, curves, automation rules, app settings.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -122,6 +122,14 @@ pub enum FanMode {
 }
 
 impl FanMode {
+    /// Keep the shared "bios" value in the saved config for compatibility.
+    pub fn label_for(&self, gpu: bool) -> &'static str {
+        match self {
+            Self::Bios if gpu => "Driver",
+            _ => self.label(),
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Bios => "BIOS",
@@ -248,6 +256,10 @@ impl Default for Rule {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Hardware the user has already been shown ("setup" = went through the first-run page).
+    pub discovered: BTreeSet<String>,
+    /// Read SSD temperatures.
+    pub drive_temps: bool,
     pub tick_ms: u64,
     /// Any CPU/GPU sensor above this forces every Hush-controlled fan to 100 %.
     pub critical_temp: f32,
@@ -267,6 +279,10 @@ pub struct Settings {
     pub auto_update: bool,
     /// Read DDR5 module temperatures over the SMBus (AMD). Off by default: not tested widely yet.
     pub ddr5_temps: bool,
+    /// Drive the fans of an NVIDIA card. Off by default, and only for the card it was enabled on.
+    pub nvidia_fans: bool,
+    /// Model, fan count and duty range the opt-in belongs to.
+    pub nvidia_device: String,
 }
 
 /// Window colours. `System` follows Windows' app mode (Settings → Personalization → Colors).
@@ -279,9 +295,17 @@ pub enum Theme {
     System,
 }
 
+impl Settings {
+    pub fn nvfan_enabled(&self, key: &str) -> bool {
+        self.nvidia_fans && !key.is_empty() && self.nvidia_device == key
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            discovered: Default::default(),
+            drive_temps: true,
             tick_ms: 1000,
             critical_temp: 90.0,
             failsafe_duty: 80.0,
@@ -294,6 +318,8 @@ impl Default for Settings {
             pinned_profile: None,
             auto_update: true,
             ddr5_temps: false,
+            nvidia_fans: false,
+            nvidia_device: String::new(),
         }
     }
 }
@@ -338,7 +364,7 @@ pub fn path() -> PathBuf {
     dir().join("config.json")
 }
 
-pub const CONFIG_VERSION: u32 = 2;
+pub const CONFIG_VERSION: u32 = 3;
 pub const MAX_PROFILE: &str = "Max";
 
 impl Config {
@@ -358,7 +384,21 @@ impl Config {
                 self.profiles.insert(at, Profile { name: MAX_PROFILE.into(), fans });
             }
         }
+        if self.version < 3 {
+            // v3: the first-run page is for new installs only.
+            self.settings.discovered.insert("setup".into());
+        }
         self.version = CONFIG_VERSION;
+    }
+
+    /// Sets a pump's minimum and lifts every curve minimum below it. Higher ones stay.
+    pub fn set_pump_min(&mut self, id: &str, min: f32) {
+        self.fans.entry(id.into()).or_default().pump_min = Some(min);
+        for p in &mut self.profiles {
+            if let Some(FanMode::Curve(c)) = p.fans.get_mut(id) {
+                c.min_duty = c.min_duty.max(min);
+            }
+        }
     }
 
     /// Atomic write (temp file + rename) so a crash never leaves half a config.
@@ -391,9 +431,10 @@ impl Config {
         if self.fans.contains_key(id) {
             return false;
         }
-        self.fans.insert(id.into(), FanInfo { hidden: !spinning, ..Default::default() });
+        let gpu = id.starts_with("gpu.fan");
+        self.fans.insert(id.into(), FanInfo { hidden: !spinning && !gpu, ..Default::default() });
         for p in &mut self.profiles {
-            let mode = if !spinning || !controllable {
+            let mode = if gpu || !spinning || !controllable {
                 FanMode::Bios
             } else if p.name.eq_ignore_ascii_case(MAX_PROFILE) {
                 FanMode::Fixed { duty: 100.0 }
@@ -438,6 +479,52 @@ mod tests {
         assert_eq!(f.pump_floor(true), None);
         f.pump = Some(true);
         assert_eq!(f.pump_floor(false), Some(23.0));
+    }
+
+    #[test]
+    fn raising_a_pump_minimum_lifts_only_lower_curves() {
+        let mut cfg = Config::default();
+        cfg.adopt_fan("fan7", true, true);
+        let set = |c: &mut Config, p: &str, d: f32| {
+            if let Some(FanMode::Curve(x)) = c.profile_mut(p).unwrap().fans.get_mut("fan7") {
+                x.min_duty = d;
+            }
+        };
+        set(&mut cfg, "Silent", 0.0);
+        set(&mut cfg, "Performance", 70.0);
+        cfg.set_pump_min("fan7", 45.0);
+        let min = |p: &str| matches!(&cfg.profile(p).unwrap().fans["fan7"], FanMode::Curve(c) if c.min_duty == if p == "Silent" { 45.0 } else { 70.0 });
+        assert!(min("Silent") && min("Performance"));
+        assert_eq!(cfg.fans["fan7"].pump_min, Some(45.0));
+    }
+
+    #[test]
+    fn only_new_installs_get_the_setup_page() {
+        assert!(!Config::default().settings.discovered.contains("setup"));
+        let mut old: Config = serde_json::from_str(r#"{"version":2}"#).unwrap();
+        old.migrate();
+        assert!(old.settings.discovered.contains("setup"));
+    }
+
+    #[test]
+    fn nvfan_starts_visible_under_driver_control_and_requires_opt_in() {
+        let mut cfg = Config::default();
+        assert_eq!(FanMode::Bios.label_for(true), "Driver");
+        assert_eq!(FanMode::Bios.label_for(false), "BIOS");
+        assert!(cfg.adopt_fan("gpu.fan1", false, true));
+        assert!(!cfg.fans["gpu.fan1"].hidden);
+        assert!(cfg.profiles.iter().all(|p| matches!(p.fans.get("gpu.fan1"), Some(FanMode::Bios))));
+        let key = "nvml/test/3/30/100";
+        assert!(!cfg.settings.nvfan_enabled(key));
+        cfg.settings.nvidia_fans = true;
+        assert!(!cfg.settings.nvfan_enabled(""));
+        cfg.settings.nvidia_device = key.into();
+        let saved = serde_json::to_string(&cfg).unwrap();
+        let loaded: Config = serde_json::from_str(&saved).unwrap();
+        assert!(loaded.settings.nvfan_enabled(key));
+        for other in ["", "nvml/test/2/30/100", "nvml/other/3/30/100", "nvml/test/3/20/100"] {
+            assert!(!loaded.settings.nvfan_enabled(other));
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! GPU telemetry. Read-only by design: GPU fans always stay with the graphics driver.
+//! GPU telemetry. Optional, separate NVML control lives in nvfan.rs.
 //!
 //! * NVIDIA: NVML (ships with the driver) for temperature, power and load.
 //! * AMD / Intel / anything else: the temperature WDDM 2.4+ drivers report to Windows (the same
@@ -75,6 +75,10 @@ impl Gpu {
         } else {
             Ok(out)
         }
+    }
+
+    pub(super) fn uses_nvml(&self) -> bool {
+        matches!(&self.backend, Backend::Nvml(_))
     }
 
     pub fn describe(&self) -> String {

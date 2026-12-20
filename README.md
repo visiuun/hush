@@ -90,16 +90,18 @@ Prefer no installer? Grab **`Hush-x.y.z-portable.zip`**, extract it anywhere and
 
 Pinning a profile from the top bar, the tray or `hush profile <name>` overrides the rules until you go back to *Auto*.
 
+**Coming from Fan Control?** Settings → Hardware → *Import Fan Control…* turns a Fan Control profile into a Hush one and shows what maps, and what it skips, before anything changes. It covers fixed speeds and graph curves on the motherboard's first fan controller and on NVIDIA cards.
+
 **Calibration.** About 90 s per fan: Hush measures max RPM, the duty where the fan stalls and the duty it needs to start again. Curve floors and kick-starts then use the real numbers, and empty headers get detected and hidden. Pumps are only measured above their minimum, never stopped.
 
 **Safety first.**
 
-- **Critical temperature**: any CPU/GPU sensor at or above the limit (default 90 °C) sends every fan to 100 %.
+- **Critical temperature**: any CPU/GPU sensor at or above the limit (default 90 °C) sends every fan to 100 %. Graphics card fans only follow the GPU's own sensors here.
 - **Lost sensors**: fans whose curve sensors disappear go to a failsafe duty.
 - **Pumps never stop**: headers the board calls a pump (AIO_PUMP, Pump Fan), and any header you mark as one, have no zero RPM and stay above a minimum duty in every profile, override and calibration. The minimum starts at 40 %. Pumps differ, so set it to what yours allows in Fans & curves.
 - **Stall detection**: a fan that should spin but reads 0 RPM raises an alert.
 - **Exit, crash or panic**: every header is handed back to the BIOS Smart Fan configuration it had before. The original state is written to disk the moment a header is taken over, so even a hard kill or power loss can't leave you with a "manual" state as the new original.
-- **GPU fans are never touched.** Hush only reads GPU temperatures; the graphics driver keeps its fans.
+- **Graphics card fans stay with their driver** unless you switch on NVIDIA fan control (experimental, Settings → Hardware). Then each GPU fan gets its own mode and curve, at 0 % or within the range the card allows (often 30–100 %). At 0 % the driver takes over and decides whether the fan stops. Hush runs them at full speed from 85 °C, and hands them back on pause, exit, a lost GPU temperature or a stall; after a crash, at the next start. Needs a single NVIDIA card, and no other GPU fan tool running.
 
 **Light.** Native Rust, no runtime, no web view, no telemetry. The daemon idles at a fraction of a percent of CPU and stops rendering entirely while the window is hidden.
 
@@ -115,7 +117,7 @@ Pinning a profile from the top bar, the tray or `hush profile <name>` overrides 
 
 | Page | |
 |---|---|
-| **Overview** | CPU, GPU and board temperatures, every fan with RPM, duty and mode, temperature and fan history |
+| **Overview** | CPU, GPU and board temperatures, every fan with RPM, duty and mode, temperature and fan history (click a name above the chart to hide its line) |
 | **Fans & curves** | Pick a fan and a profile, set BIOS / Fixed / Curve, drag the curve, tune smoothing, hysteresis, look-ahead, ramps, zero-RPM; copy a curve to the fans you pick; calibrate; mark pumps; rename or hide |
 | **Automation** | Base profile and rules |
 | **Settings** | Theme, updates, startup, tray behaviour, update rate, critical temperature, failsafe duty, history length, hardware status, CLI |
@@ -241,7 +243,7 @@ Hush talks to the motherboard's Super I/O chip, the part that actually drives th
 |---|---|
 | AMD Ryzen (Zen 1 – Zen 5) | Tctl and per-CCD temperatures ✅ tested on Zen 3 and Zen 5 (Ryzen 5 9600X) |
 | Intel Core (Nehalem and newer) | Package temperature |
-| NVIDIA GPUs | Temperature, power, load (NVML) ✅ tested |
+| NVIDIA GPUs | Temperature, power, load (NVML) ✅ tested. Fan control is off by default: Settings → Hardware → NVIDIA fan control |
 | AMD / Intel GPUs | Temperature (WDDM, same as Task Manager) |
 | Motherboard | Whatever the Super I/O exposes (board, socket, chipset, VRM, …) |
 | SSDs | Temperature of NVMe and SATA SSDs, read through Windows every 5 s ✅ tested. Hard disks are left alone so they can spin down |
@@ -332,7 +334,8 @@ The C runtime is linked statically (`.cargo/config.toml`), so the binaries run o
 ## Credits
 
 - [PawnIO](https://pawnio.eu) by namazso: the driver and the signed modules in `assets/pawnio` (LGPL-2.1, see `assets/pawnio/COPYING`).
-- [DejikoRU](https://github.com/DejikoRU) contributed and tested the HP ENVY x360 15-eu0xxx and CHUWI AuBox 8745HS configs, documented the AuBox IP3 firmware interface, and worked out the NCT6701D and Zen 5 CCD support on a ROG STRIX B850-A. The SSD and DDR5 temperatures are based on their patches.
+- [DejikoRU](https://github.com/DejikoRU) contributed and tested the HP ENVY x360 15-eu0xxx and CHUWI AuBox 8745HS configs, documented the AuBox IP3 firmware interface, and worked out the NCT6701D and Zen 5 CCD support on a ROG STRIX B850-A. The SSD and DDR5 temperatures, NVIDIA fan control, the setup page and the Fan Control import are based on their patches.
+- Fan header names for about 225 motherboards come from LibreHardwareMonitor ([`assets/boards/lhm.json`](assets/boards/lhm.json), MPL-2.0, regenerated with `scripts/lhm_boards.py`). They are display names only.
 - Register maps for the Super I/O chips are based on the research in [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) and the Linux `nct6775`, `nct6683` and `it87` drivers.
 - Built with [egui](https://github.com/emilk/egui), [tray-icon](https://github.com/tauri-apps/tray-icon), [nvml-wrapper](https://github.com/rust-nvml/nvml-wrapper) and [windows-rs](https://github.com/microsoft/windows-rs).
 

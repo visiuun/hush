@@ -9,7 +9,7 @@
 //! {"cmd":"update","install":false}          check GitHub; install:true downloads and restarts
 //! ```
 
-use crate::config::FanMode;
+use crate::config::{Curve, FanMode};
 use crate::engine::{Cmd, Shared};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -115,7 +115,7 @@ pub fn handle(sh: &Arc<Shared>, hooks: &Hooks, req: Request) -> Response {
                 None => Response::err(format!("No profile named '{n}'")),
             }
         }
-        Request::Set { fan, mode } => match resolve_fan(sh, &fan) {
+        Request::Set { fan, mut mode } => match resolve_fan(sh, &fan) {
             Some(id) => {
                 if let Some(f) = sh.snapshot().fan(&id) {
                     if !f.controllable {
@@ -123,6 +123,16 @@ pub fn handle(sh: &Arc<Shared>, hooks: &Hooks, req: Request) -> Response {
                             Some(l) => format!("{} is linked to {l} and can't be set on its own", f.name),
                             None => format!("{} is read-only", f.name),
                         });
+                    }
+                    if let Some([lo,hi]) = f.gpu_limits {
+                        match &mut mode {
+                            FanMode::Fixed { duty } if *duty != 0.0 && !(*duty >= lo as f32 && *duty <= hi as f32) => {
+                                return Response::err(format!("Use {lo}–{hi}% or 0 for NVIDIA driver control"));
+                            }
+                            // Presets look at the CPU; on a graphics card they should look at the GPU.
+                            FanMode::Curve(c) if c.source == Curve::default().source => c.source.sensors = vec!["gpu".into()],
+                            _ => {}
+                        }
                     }
                     if let (Some(floor), FanMode::Fixed { duty }) = (f.pump_floor, &mode) {
                         if *duty < floor {
@@ -132,6 +142,7 @@ pub fn handle(sh: &Arc<Shared>, hooks: &Hooks, req: Request) -> Response {
                 }
                 let msg = match &mode {
                     FanMode::Fixed { duty } => format!("{id} → {duty:.0} %"),
+                    FanMode::Bios if id.starts_with("gpu.fan") => format!("{id} → NVIDIA driver"),
                     FanMode::Bios => format!("{id} → BIOS control"),
                     FanMode::Curve(_) => format!("{id} → custom curve"),
                 };
@@ -160,17 +171,18 @@ pub fn handle(sh: &Arc<Shared>, hooks: &Hooks, req: Request) -> Response {
         }
         Request::Pause { on } => {
             sh.send(Cmd::Pause(on));
-            Response::ok(if on { "Paused — BIOS has control" } else { "Resumed" })
+            Response::ok(if on { "Paused — returning control to firmware and GPU driver" } else { "Resumed" })
         }
         Request::Calibrate { fans } => {
             let ids: Vec<String> = if fans.is_empty() || fans.iter().any(|f| f == "all") {
-                sh.snapshot().fans.iter().filter(|f| !f.hidden && f.controllable).map(|f| f.id.clone()).collect()
+                sh.snapshot().fans.iter().filter(|f| !f.hidden && f.controllable && f.gpu_limits.is_none()).map(|f| f.id.clone()).collect()
             } else {
                 match fans.iter().map(|f| resolve_fan(sh, f).ok_or(f.clone())).collect::<Result<Vec<_>, _>>() {
                     Ok(v) => v,
                     Err(f) => return Response::err(format!("Unknown fan '{f}'")),
                 }
             };
+            if ids.iter().any(|id| id.starts_with("gpu.fan")) { return Response::err("GPU calibration is disabled"); }
             let msg = format!("Calibrating {} (~90 s each)", ids.join(", "));
             sh.send(Cmd::Calibrate(ids));
             Response::ok(msg)
@@ -225,7 +237,7 @@ pub fn handle(sh: &Arc<Shared>, hooks: &Hooks, req: Request) -> Response {
             let msg = match (&state, install) {
                 (State::Available { version }, false) => Ok(format!("Hush {version} is available (you have {current}); hush update installs it")),
                 (State::Available { .. }, true) => update::install_async(|| {})
-                    .map(|v| format!("Downloading Hush {v}. Hush restarts by itself when it's done; fans go to the BIOS for a few seconds")),
+                    .map(|v| format!("Downloading Hush {v}. Hush restarts by itself when it's done; fans return to firmware or driver control for a few seconds")),
                 (State::Downloading { version, progress }, _) => Ok(format!("Downloading Hush {version}… {:.0} %", progress * 100.0)),
                 (State::Ready { version }, _) => Ok(format!("Hush {version} is installed and restarting")),
                 (State::UpToDate, _) => Ok(format!("Hush {current} is the latest release")),
@@ -239,7 +251,7 @@ pub fn handle(sh: &Arc<Shared>, hooks: &Hooks, req: Request) -> Response {
         }
         Request::Quit => {
             (hooks.quit)();
-            Response::ok("Hush is exiting — fans returned to BIOS control")
+            Response::ok("Hush is exiting — fans returned to firmware or driver control")
         }
     }
 }

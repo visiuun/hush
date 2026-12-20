@@ -490,7 +490,7 @@ pub fn text_field(ui: &mut Ui, s: &mut String, hint: &str, w: f32) -> Response {
 /// Dropdown over string options; returns true on change.
 pub fn dropdown(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, value: &mut String, options: &[String], w: f32) -> bool {
     let mut changed = false;
-    egui::ComboBox::from_id_salt(id).width(w).selected_text(egui::RichText::new(value.as_str()).font(reg(12.5))).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).width(w).truncate().selected_text(egui::RichText::new(value.as_str()).font(reg(12.5))).show_ui(ui, |ui| {
         for o in options {
             if ui.selectable_label(*value == *o, o).clicked() && *value != *o {
                 *value = o.clone();

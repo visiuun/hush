@@ -309,6 +309,10 @@ impl SuperIo for Nct {
         }
     }
 
+    fn verified_labels(&self) -> bool {
+        self.b850_a
+    }
+
     fn controllable(&self, i: usize) -> bool {
         !(self.b850_a && i == B850_A_OPT)
     }

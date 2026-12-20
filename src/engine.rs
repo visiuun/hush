@@ -52,7 +52,8 @@ pub struct FanView {
     pub rpm: Option<f32>,
     /// Duty the chip reports right now.
     pub duty: f32,
-    /// Duty Hush is aiming for (None when the BIOS is in charge).
+    /// Displayed target. A GPU stop request is Some(0) even when the driver implements it.
+    /// None means there is no active target.
     pub target: Option<f32>,
     pub mode: String,
     /// Temperature the curve is currently looking at (after smoothing / look-ahead).
@@ -71,6 +72,9 @@ pub struct FanView {
     /// Lowest duty Hush sends, for pumps. `None` = an ordinary fan, which may stop.
     #[serde(default)]
     pub pump_floor: Option<f32>,
+    #[serde(default)]
+    /// Graphics card fans: the manual range. 0 % hands the fan back to the driver.
+    pub gpu_limits: Option<[u32; 2]>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -106,6 +110,11 @@ pub struct Snapshot {
     /// That config ships with Hush and was tested on this model.
     #[serde(default)]
     pub nbfc_tested: bool,
+    /// NVIDIA fans Hush could drive (count, lowest, highest duty), enabled or not.
+    #[serde(default)]
+    pub nv_layout: Option<[u32; 3]>,
+    #[serde(default)]
+    pub nv_key: String,
 }
 
 impl Snapshot {
@@ -203,6 +212,8 @@ struct Ctl {
     stall_ticks: u32,
     seen_spinning: bool,
     eff_temp: Option<f32>,
+    /// The card is hot: its fans run at full speed until it cools down.
+    gpu_hot: bool,
 }
 
 enum CalPhase {
@@ -240,6 +251,8 @@ pub struct Engine {
     boost_until: Option<Instant>,
     paused: bool,
     critical: bool,
+    /// A GPU sensor is over the limit. Graphics card fans ignore a hot CPU: they can't cool it.
+    critical_gpu: bool,
     cal_queue: VecDeque<String>,
     cal: Option<CalRun>,
     auto: Automation,
@@ -251,6 +264,8 @@ pub struct Engine {
     /// The automatic search ran (or wasn't needed) this session.
     nbfc_asked: bool,
     builtin: Vec<String>,
+    /// Why GPU fan control stopped, so it is announced once.
+    gpu_fault: Option<String>,
 }
 
 impl Engine {
@@ -286,6 +301,7 @@ impl Engine {
                     boost_until: None,
                     paused: false,
                     critical: false,
+                    critical_gpu: false,
                     cal_queue: VecDeque::new(),
                     cal: None,
                     auto: Automation::default(),
@@ -296,6 +312,7 @@ impl Engine {
                     nbfc_job: None,
                     nbfc_asked: false,
                     builtin: Vec::new(),
+                    gpu_fault: None,
                 };
                 e.run();
             })
@@ -333,7 +350,18 @@ impl Engine {
 
             self.sync_config(now);
             self.hub.enable_ddr5(self.cfg.settings.ddr5_temps);
+            let nv = self.cfg.settings.nvfan_enabled(&self.hub.nv_key);
+            self.hub.enable_nvfan(nv);
             self.hub.read(&mut sensors, &mut fans, &mut extra);
+            let fault = self.hub.nv_fault();
+            if fault.is_some() && fault != self.gpu_fault {
+                self.alert(format!("GPU fans are back with the driver: {}", fault.as_deref().unwrap_or_default()));
+            }
+            self.gpu_fault = fault;
+            if !fans.iter().any(|f| f.gpu_limits.is_some()) {
+                self.ctl.retain(|id, _| !id.starts_with("gpu.fan"));
+                self.overrides.retain(|id, _| !id.starts_with("gpu.fan"));
+            }
             self.adopt(&fans);
             self.auto.evaluate(&self.cfg, &sensors, self.pinned.as_deref());
             self.update_critical(&sensors);
@@ -346,10 +374,10 @@ impl Engine {
 
     fn shutdown(&mut self) {
         self.hub.restore_all();
-        self.sh.stopped.store(true, Ordering::Release);
-        if self.dirty_since.is_some() {
-            let _ = self.cfg.save();
+        if self.dirty_since.is_some() || self.sh.config_rev.load(Ordering::Acquire) != self.cfg_rev {
+            let _ = self.sh.config.read().save();
         }
+        self.sh.stopped.store(true, Ordering::Release);
     }
 
     fn alert(&mut self, msg: String) {
@@ -361,6 +389,7 @@ impl Engine {
     fn handle(&mut self, c: Cmd) {
         match c {
             Cmd::SetProfile(p) => {
+                self.sync_config(Instant::now());
                 self.pinned = p.and_then(|p| self.cfg.profile(&p).map(|p| p.name.clone()));
                 let pinned = self.pinned.clone();
                 self.edit_cfg(|c| c.settings.pinned_profile = pinned);
@@ -399,9 +428,11 @@ impl Engine {
         if rev != self.cfg_rev {
             self.cfg_rev = rev;
             self.cfg = self.sh.config.read().clone();
+            self.pinned = self.cfg.settings.pinned_profile.clone().filter(|p| self.cfg.profile(p).is_some());
             self.sh.history.write().cap = self.cfg.settings.history_minutes as usize * 60_000 / self.cfg.settings.tick_ms.max(250) as usize;
             self.dirty_since = Some(now);
         }
+        self.hub.enable_storage(self.cfg.settings.drive_temps);
         if self.dirty_since.is_some_and(|t| now - t > Duration::from_millis(800)) {
             self.dirty_since = None;
             if let Err(e) = self.cfg.save() {
@@ -412,9 +443,8 @@ impl Engine {
 
     fn edit_cfg(&mut self, f: impl FnOnce(&mut Config)) {
         self.sh.edit_config(f);
-        self.cfg = self.sh.config.read().clone();
-        self.cfg_rev = self.sh.config_rev.load(Ordering::Acquire);
-        self.dirty_since = Some(Instant::now());
+        // Keep pins and the fan table in sync if adoption coincides with import.
+        self.sync_config(Instant::now());
     }
 
     /// Registers fans the first time we see them (with spin-aware defaults).
@@ -452,7 +482,7 @@ impl Engine {
         }
         self.nbfc_asked = true;
         let laptop = crate::winutil::has_battery() || !self.builtin.is_empty();
-        let no_control = fans.iter().all(|f| !f.controllable);
+        let no_control = fans.iter().all(|f| !f.controllable || f.gpu_limits.is_some());
         if no_control && !hw::ec::config_path().exists() && nbfc::due(laptop) {
             self.start_nbfc_search();
         }
@@ -502,13 +532,15 @@ impl Engine {
 
     fn update_critical(&mut self, sensors: &[hw::Sensor]) {
         let crit = self.cfg.settings.critical_temp;
-        let hot = sensors.iter().filter(|s| s.group == "CPU" || s.group == "GPU").map(|s| s.value).fold(f32::MIN, f32::max);
+        let max = |g: &str| sensors.iter().filter(|s| s.group == g).map(|s| s.value).fold(f32::MIN, f32::max);
+        let gpu = max("GPU");
+        let hot = max("CPU").max(gpu);
+        self.critical_gpu = over_limit(self.critical_gpu, gpu, crit);
         if !self.critical && hot >= crit {
             self.critical = true;
-            self.alert(format!("Critical temperature {hot:.0} °C — all fans at 100 %"));
-        } else if self.critical && hot < crit - 5.0 {
-            self.critical = false;
+            self.alert(format!("Critical temperature {hot:.0} °C — fans at 100 %"));
         }
+        self.critical = over_limit(self.critical, hot, crit);
     }
 
     fn mode_for(&self, fan: &str) -> (FanMode, bool) {
@@ -541,19 +573,21 @@ impl Engine {
         let mut views = Vec::with_capacity(fans.len());
         let mut writes: Vec<(String, Option<f32>)> = Vec::new();
         let mut new_alerts = Vec::new();
+        let mut gpu_stall = false;
         for f in fans {
             let info = self.cfg.fans.get(&f.id).cloned().unwrap_or_default();
             let calib = info.calibration.clone();
-            let pump_floor = info.pump_floor(f.pump).filter(|_| f.controllable);
+            let pump_floor = info.pump_floor(f.pump).filter(|_| f.controllable && f.gpu_limits.is_none());
             let (mode, overridden) = if f.controllable { self.mode_for(&f.id) } else { (FanMode::Bios, false) };
             let ctl = self.ctl.entry(f.id.clone()).or_default();
             let rpm = f.rpm.unwrap_or(0.0);
             if rpm > 100.0 {
                 ctl.seen_spinning = true;
             }
-            let mut mode_label = mode.label().to_string();
+            let mut mode_label = mode.label_for(f.gpu_limits.is_some()).to_string();
 
             // 1. What the profile / override wants (before global overrides).
+            let mut missing_source = false;
             let wanted: Option<f32> = match &mode {
                 FanMode::Bios => {
                     ctl.ema = None;
@@ -563,7 +597,10 @@ impl Engine {
                 FanMode::Fixed { duty } => {
                     ctl.ema = None;
                     ctl.eff_temp = None;
-                    Some(*duty)
+                    Some(match f.gpu_limits {
+                        Some([lo,hi]) if *duty > 0.0 => (*duty).clamp(lo as f32, hi as f32),
+                        _ => *duty
+                    })
                 }
                 FanMode::Curve(c) => match Self::source_temp(sensors, c) {
                     Some(t) => {
@@ -583,7 +620,9 @@ impl Engine {
                         ctl.eff_temp = Some(eff);
                         let mut d = c.eval(eff);
                         // Zero-RPM with its own hysteresis band.
-                        if c.zero_rpm && pump_floor.is_none() {
+                        if let Some([lo,hi]) = f.gpu_limits {
+                            d = gpu_request(c, d, lo as f32, hi as f32);
+                        } else if c.zero_rpm && pump_floor.is_none() {
                             if d < c.stop_below || (ctl.stopped && d < c.stop_below + 5.0) {
                                 d = 0.0;
                             }
@@ -594,8 +633,9 @@ impl Engine {
                         Some(d.clamp(0.0, 100.0))
                     }
                     None => {
+                        missing_source = true;
                         ctl.lost_ticks += 1;
-                        if ctl.lost_ticks == 3 {
+                        if ctl.lost_ticks == 3 && f.gpu_limits.is_none() {
                             new_alerts.push(format!("{}: curve sensors unavailable — failsafe {:.0} %", info.name_or(&f.default_name), self.cfg.settings.failsafe_duty));
                         }
                         Some(self.cfg.settings.failsafe_duty)
@@ -613,7 +653,7 @@ impl Engine {
             } else if self.paused {
                 mode_label = "Paused".into();
                 None
-            } else if self.critical && !info.hidden {
+            } else if (if f.gpu_limits.is_some() { self.critical_gpu } else { self.critical }) && !info.hidden {
                 mode_label = "Critical".into();
                 Some(100.0)
             } else if boost && !info.hidden {
@@ -666,15 +706,53 @@ impl Engine {
                 ctl.kick_until = None;
             }
             ctl.out = out;
+            // Keep the requested zero separate from the NVML release command.
+            let mut released_target = None;
+            if let Some([lo,hi]) = f.gpu_limits {
+                let gpu_temp = sensors.iter().find(|s| s.id == "gpu").map(|s| s.value);
+                ctl.gpu_hot = gpu_temp.is_some_and(|t| gpu_hot(ctl.gpu_hot, t));
+                let auto = self.paused || info.hidden || gpu_temp.is_none() ||
+                    (forced.is_none() && (missing_source || target.is_none_or(|v| v <= 0.0)));
+                cmd = if auto {
+                    if !self.paused {
+                        let available = f.controllable && !info.hidden && gpu_temp.is_some() && !missing_source;
+                        let (shown, state) = gpu_release_view(target, available, f.rpm, &mode_label);
+                        released_target = shown;
+                        mode_label = state.to_owned();
+                    }
+                    None
+                } else if ctl.gpu_hot {
+                    mode_label = "GPU hot".into();
+                    Some(hi as f32)
+                } else {
+                    out.map(|v| v.round().clamp(lo as f32, hi as f32))
+                };
+                ctl.stopped = cmd.is_none();
+                ctl.kick_until = None;
+                ctl.out = match (cmd, out) {
+                    (Some(_), Some(v)) if mode_label != "GPU hot" => Some(v.clamp(lo as f32, hi as f32)),
+                    _ => cmd,
+                };
+            }
 
             // 4. Stall detection (only for fans known to have a tachometer).
-            let expect_spin = cmd.unwrap_or(f.duty) >= calib.as_ref().map_or(35.0, |k| k.stop_duty + 12.0);
-            if ctl.seen_spinning && expect_spin && rpm < 1.0 && ctl.kick_until.is_none_or(|k| k < now) {
+            let expect_spin = if f.gpu_limits.is_some() {
+                cmd.is_some() && f.manual
+            } else {
+                cmd.unwrap_or(f.duty) >= calib.as_ref().map_or(35.0, |k| k.stop_duty + 12.0)
+            };
+            if (ctl.seen_spinning || f.gpu_limits.is_some()) && expect_spin && rpm < 1.0 && ctl.kick_until.is_none_or(|k| k < now) {
                 ctl.stall_ticks += 1;
             } else {
                 ctl.stall_ticks = 0;
             }
             let stalled = ctl.stall_ticks as f32 * dt > 8.0;
+            if stalled && f.gpu_limits.is_some() && cmd.is_some() {
+                cmd = None;
+                mode_label = "Driver".into();
+                gpu_stall = true;
+                new_alerts.push(format!("{}: GPU fan stalled, requesting driver control", f.default_name));
+            }
             if stalled && ctl.stall_ticks as f32 * dt <= 8.0 + dt * 1.5 && self.cfg.settings.notify_stall {
                 new_alerts.push(format!("{} looks stalled (0 RPM at {:.0} %)", info.name_or(&f.default_name), cmd.unwrap_or(f.duty)));
             }
@@ -693,7 +771,7 @@ impl Engine {
                 name: info.name_or(&f.default_name),
                 rpm: f.rpm,
                 duty: f.duty,
-                target: cmd,
+                target: cmd.or(released_target),
                 mode: mode_label,
                 source_temp: ctl.eff_temp,
                 overridden,
@@ -702,11 +780,16 @@ impl Engine {
                 header: f.default_name.clone(),
                 controllable: f.controllable,
                 linked: f.linked.clone(),
+                gpu_limits: f.gpu_limits,
                 pump_floor,
             });
         }
         for a in new_alerts {
             self.alert(a);
+        }
+        if gpu_stall {
+            self.hub.suspend_gpu();
+            writes.retain(|(id,_)| !id.starts_with("gpu.fan"));
         }
         for (id, e) in self.hub.set_many(&writes) {
             let name = views.iter().find(|v: &&FanView| v.id == id).map_or(id.as_str(), |v| &v.name);
@@ -724,6 +807,7 @@ impl Engine {
                 let Some(x) = fans.iter().find(|x| x.id == f) else { return };
                 let info = self.cfg.fans.get(&x.id).cloned().unwrap_or_default();
                 let name = info.name_or(&x.default_name);
+                if x.gpu_limits.is_some() { return; }
                 if !x.controllable {
                     self.alert(format!("{name}: read-only, nothing to calibrate"));
                 } else if x.builtin && x.rpm.is_none() {
@@ -904,6 +988,8 @@ impl Engine {
             tick_ms: self.cfg.settings.tick_ms as f32,
             nbfc_found,
             nbfc_tested,
+            nv_layout: self.hub.nv_layout,
+            nv_key: self.hub.nv_key.clone(),
         };
         *self.sh.snap.write() = Arc::new(snap);
         if let Some(f) = &*self.sh.on_update.lock() {
@@ -928,9 +1014,67 @@ impl crate::config::FanInfo {
     }
 }
 
+/// Critical from `limit` on, until it drops more than 5 °C below.
+fn over_limit(was: bool, t: f32, limit: f32) -> bool {
+    t >= if was { limit - 5.0 } else { limit }
+}
+
+/// A quiet curve must not cook the card: full speed from 85 °C until it is back under 80 °C.
+fn gpu_hot(was: bool, t: f32) -> bool {
+    t >= if was { 80.0 } else { 85.0 }
+}
+
+fn gpu_request(c: &Curve, requested: f32, lo: f32, hi: f32) -> f32 {
+    // At the exact threshold resume manual control. Temperature hysteresis
+    // remains in the engine, but the case-fan +5% restart rule does not apply.
+    if c.zero_rpm && requested < c.stop_below.clamp(lo, hi) { 0.0 }
+    else { requested.max(c.min_duty).clamp(lo, hi) }
+}
+
+// Zero RPM describes a measured stop. While coasting down, keep the actual mode.
+fn gpu_release_view(target: Option<f32>, available: bool, rpm: Option<f32>, mode: &str) -> (Option<f32>, &str) {
+    if available && target == Some(0.0) {
+        (Some(0.0), if rpm == Some(0.0) { "Zero RPM" } else { mode })
+    } else {
+        (None, "Driver")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_hot_has_a_hold_band() {
+        assert!(!over_limit(false, 89.9, 90.0) && over_limit(false, 90.0, 90.0));
+        assert!(over_limit(true, 85.0, 90.0) && !over_limit(true, 84.9, 90.0));
+        assert!(!gpu_hot(false, 84.0) && gpu_hot(false, 85.0));
+        assert!(gpu_hot(true, 80.0) && !gpu_hot(true, 79.0));
+    }
+    #[test]
+    fn nvfan_zero_threshold_follows_hardware_and_resumes_at_limit(){
+        let mut c=Curve{zero_rpm:true,stop_below:6.,min_duty:0.,..Default::default()};
+        for lo in [20.,30.,36.] {
+            assert_eq!(gpu_request(&c,lo-0.01,lo,100.),0.);
+            assert_eq!(gpu_request(&c,lo,lo,100.),lo);
+        }
+        c.stop_below=40.;
+        assert_eq!(gpu_request(&c,39.,30.,100.),0.);
+        assert_eq!(gpu_request(&c,40.,30.,100.),40.);
+        c.zero_rpm=false;
+        assert_eq!(gpu_request(&c,0.,30.,100.),30.);
+    }
+    #[test]
+    fn nvfan_zero_is_a_target_not_an_rpm_measurement() {
+        for mode in ["Curve", "Fixed"] {
+            assert_eq!(gpu_release_view(Some(0.),true,Some(0.),mode), (Some(0.),"Zero RPM"));
+            assert_eq!(gpu_release_view(Some(0.),true,Some(410.),mode), (Some(0.),mode));
+            assert_eq!(gpu_release_view(Some(0.),true,None,mode), (Some(0.),mode));
+            assert_eq!(gpu_release_view(Some(0.),false,Some(0.),mode), (None,"Driver"));
+        }
+        assert_eq!(gpu_release_view(None,true,Some(0.),"BIOS"), (None,"Driver"));
+        assert_eq!(gpu_release_view(Some(50.),false,None,"Fixed"), (None,"Driver"));
+    }
 
     #[test]
     fn pump_calibration_never_goes_below_the_minimum() {

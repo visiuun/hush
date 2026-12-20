@@ -4,6 +4,7 @@
 pub mod automation;
 pub mod config;
 pub mod engine;
+pub mod fancontrol;
 pub mod hw;
 pub mod ipc;
 pub mod update;
