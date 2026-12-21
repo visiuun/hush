@@ -3,7 +3,54 @@
 use super::icon_draw::logo_rgba;
 use hushcore::engine::Snapshot;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use tray_icon::menu::ContextMenu;
 use tray_icon::{TrayIcon, TrayIconBuilder};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, HMENU, PostMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN,
+    TrackPopupMenu, WM_NULL,
+};
+
+/// The tray's hidden window and its menu, for [`popup`] (called from the tray event handler).
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static MENU: AtomicIsize = AtomicIsize::new(0);
+
+/// Opens the tray menu inside the work area. The tray library opens it with its bottom at the
+/// cursor, which sits on the taskbar, and the taskbar can then cover the last items.
+pub fn popup() {
+    let (window, menu) = (WINDOW.load(Ordering::Acquire), MENU.load(Ordering::Acquire));
+    if window == 0 || menu == 0 {
+        return;
+    }
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return;
+        }
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let work = if GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() { Some(mi.rcWork) } else { None };
+        let (mut x, mut y, mut flags) = (pt.x, pt.y, TPM_BOTTOMALIGN | TPM_LEFTALIGN);
+        if let Some(w) = work {
+            if pt.y >= w.bottom {
+                y = w.bottom;
+            } else if pt.y < w.top {
+                (y, flags) = (w.top, TPM_TOPALIGN | TPM_LEFTALIGN);
+            } else if pt.x >= w.right {
+                (x, flags) = (w.right, TPM_BOTTOMALIGN | TPM_RIGHTALIGN);
+            } else if pt.x < w.left {
+                x = w.left;
+            }
+        }
+        let hwnd = HWND(window as _);
+        // Foreground first, or the menu doesn't close on a click elsewhere.
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(HMENU(menu as _), flags | TPM_RIGHTBUTTON, x, y, None, hwnd, None);
+        // The shell docs ask for a benign message afterwards to finish the task switch.
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+}
 
 pub struct Tray {
     icon: TrayIcon,
@@ -41,13 +88,16 @@ impl Tray {
         let exit = MenuItem::new("Exit Hush", true, None);
         let menu = Menu::new();
         menu.append_items(&[&open, &PredefinedMenuItem::separator(), &sub, &boost, &pause, &PredefinedMenuItem::separator(), &exit]).ok()?;
+        MENU.store(menu.hpopupmenu(), Ordering::Release);
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            .with_menu_on_right_click(false)
             .with_tooltip("Hush")
             .with_icon(tray_icon::Icon::from_rgba(logo_rgba(32), 32, 32).ok()?)
             .with_menu_on_left_click(false)
             .build()
             .ok()?;
+        WINDOW.store(icon.window_handle() as isize, Ordering::Release);
         Some(Self { icon, open, auto, profiles: items, boost, pause, exit, profile_names: profiles.to_vec(), tooltip: String::new() })
     }
 

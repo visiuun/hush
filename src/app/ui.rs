@@ -319,44 +319,64 @@ impl App {
         let w = ui.available_width();
         let gap = 12.0;
         let tw = (w - gap * 2.0) / 3.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            let cpu = s.sensor("cpu");
-            let ccd = s.sensors.iter().filter(|x| x.id.starts_with("ccd")).map(|x| x.value).fold(f32::MIN, f32::max);
-            metric_tile(
-                ui,
-                tw,
-                "CPU",
-                cpu.map(|c| c.value),
-                &[
-                    s.cpu_load.map(|l| format!("{l:.0}% load")).unwrap_or_default(),
-                    if ccd > 0.0 { format!("CCD {ccd:.0}°") } else { String::new() },
-                ],
-                hist.get("t:cpu"),
-            );
-            let gpu = s.sensor("gpu");
-            metric_tile(
-                ui,
-                tw,
-                gpu.map(|g| g.name.as_str()).unwrap_or("GPU"),
-                gpu.map(|g| g.value),
-                &[s.gpu_load.map(|l| format!("{l:.0}% load")).unwrap_or_default(), s.gpu_power.map(|p| format!("{p:.0} W")).unwrap_or_default()],
-                hist.get("t:gpu"),
-            );
-            let board = ["mb.systin", "mb.system", "mb.temp1"]
-                .iter()
-                .find_map(|id| s.sensor(id))
-                .or_else(|| s.sensors.iter().find(|x| x.group == "Motherboard" && !x.hidden));
-            let socket = s.sensor("mb.cputin").or_else(|| s.sensor("mb.socket"));
-            metric_tile(
-                ui,
-                tw,
-                "Motherboard",
-                board.map(|b| b.value),
-                &[socket.map(|x| format!("Socket {:.0}°", x.value)).unwrap_or_default()],
-                board.and_then(|b| hist.get(&format!("t:{}", b.id))),
-            );
-        });
+        let keys = tiles(cfg);
+        for chunk in keys.chunks(3) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for k in chunk {
+                    match k.as_str() {
+                        "cpu" => {
+                            let cpu = s.sensor("cpu");
+                            let ccd = s.sensors.iter().filter(|x| x.id.starts_with("ccd")).map(|x| x.value).fold(f32::MIN, f32::max);
+                            metric_tile(
+                                ui,
+                                tw,
+                                "CPU",
+                                cpu.map(|c| c.value),
+                                &[
+                                    s.cpu_load.map(|l| format!("{l:.0}% load")).unwrap_or_default(),
+                                    if ccd > 0.0 { format!("CCD {ccd:.0}°") } else { String::new() },
+                                ],
+                                hist.get("t:cpu"),
+                            );
+                        }
+                        "gpu" => {
+                            let gpu = s.sensor("gpu");
+                            metric_tile(
+                                ui,
+                                tw,
+                                gpu.map(|g| g.name.as_str()).unwrap_or("GPU"),
+                                gpu.map(|g| g.value),
+                                &[s.gpu_load.map(|l| format!("{l:.0}% load")).unwrap_or_default(), s.gpu_power.map(|p| format!("{p:.0} W")).unwrap_or_default()],
+                                hist.get("t:gpu"),
+                            );
+                        }
+                        "board" => {
+                            let board = ["mb.systin", "mb.system", "mb.temp1"]
+                                .iter()
+                                .find_map(|id| s.sensor(id))
+                                .or_else(|| s.sensors.iter().find(|x| x.group == "Motherboard" && !x.hidden));
+                            let socket = s.sensor("mb.cputin").or_else(|| s.sensor("mb.socket"));
+                            metric_tile(
+                                ui,
+                                tw,
+                                "Motherboard",
+                                board.map(|b| b.value),
+                                &[socket.map(|x| format!("Socket {:.0}°", x.value)).unwrap_or_default()],
+                                board.and_then(|b| hist.get(&format!("t:{}", b.id))),
+                            );
+                        }
+                        id => {
+                            let x = s.sensor(id);
+                            let name = tile_name(id, s);
+                            // The group says where the sensor sits, unless the name already does.
+                            let group = x.map(|x| x.group.clone()).filter(|g| *g != name).unwrap_or_default();
+                            metric_tile(ui, tw, &name, x.map(|x| x.value), &[group], hist.get(&format!("t:{id}")));
+                        }
+                    }
+                }
+            });
+        }
         ui.add_space(4.0);
 
         // Fan cards.
@@ -454,17 +474,25 @@ impl App {
                     let sel = self.sel_fan.as_deref() == Some(&f.id);
                     let (rect, resp) = ui.allocate_exact_size(vec2(list_w, 54.0), Sense::click());
                     let hov = resp.hovered();
-                    let fill = if sel { SEL() } else if hov { WELL() } else { CARD() };
-                    ui.painter().rect(rect, CornerRadius::same(10), fill, Stroke::new(1.0, if sel { BORDER_HI() } else { BORDER() }), StrokeKind::Inside);
+                    // Same accent as the selected temperature sources, so the fan being edited stands out.
+                    let (fill, stroke) = if sel { (ACCENT_DIM(), ACCENT().gamma_multiply(0.6)) } else if hov { (WELL(), BORDER()) } else { (CARD(), BORDER()) };
+                    ui.painter().rect(rect, CornerRadius::same(10), fill, Stroke::new(1.0, stroke), StrokeKind::Inside);
                     let alpha = if f.hidden { 0.45 } else { 1.0 };
                     ui.painter().text(rect.min + vec2(14.0, 18.0), Align2::LEFT_CENTER, &f.name, semi(13.0), TEXT().gamma_multiply(alpha));
-                    let mode = if f.controllable {
-                        cfg.profile(&profile).and_then(|p| p.fans.get(&f.id))
-                            .unwrap_or(&FanMode::Bios).label_for(f.gpu_limits.is_some())
-                    } else { f.mode.as_str() };
+                    let gpu = f.gpu_limits.is_some();
+                    // Who drives the fan right now wins over the configured mode: pause, boost, …
+                    let mode = if !f.controllable {
+                        f.mode.clone()
+                    } else if s.paused {
+                        format!("Paused · {}", FanMode::Bios.label_for(gpu))
+                    } else if matches!(f.mode.as_str(), "Critical" | "Boost" | "Calibrating" | "GPU hot") {
+                        f.mode.clone()
+                    } else {
+                        cfg.profile(&profile).and_then(|p| p.fans.get(&f.id)).unwrap_or(&FanMode::Bios).label_for(gpu).to_string()
+                    };
                     // The header's own name only adds something once the fan was renamed.
                     let sub = if f.name == f.header { mode.to_string() } else { format!("{} · {mode}", f.header) };
-                    ui.painter().text(rect.min + vec2(14.0, 37.0), Align2::LEFT_CENTER, sub, reg(11.0), DIM().gamma_multiply(alpha));
+                    ui.painter().text(rect.min + vec2(14.0, 37.0), Align2::LEFT_CENTER, sub, reg(11.0), if sel { ACCENT() } else { DIM() }.gamma_multiply(alpha));
                     let rpm = f.rpm.map(|r| format!("{r:.0}")).unwrap_or_else(|| "—".into());
                     ui.painter().text(pos2(rect.right() - 14.0, rect.top() + 18.0), Align2::RIGHT_CENTER, rpm, mono(13.0), if f.stalled { RED() } else { TEXT().gamma_multiply(alpha) });
                     ui.painter().text(pos2(rect.right() - 14.0, rect.top() + 37.0), Align2::RIGHT_CENTER, format!("{:.0}%", f.duty), mono(11.0), DIM());
@@ -631,6 +659,9 @@ impl App {
                                 c.min_duty=0.;
                                 c.stop_below=lo as f32;
                                 c.zero_rpm=true;
+                            } else if f.pump_floor.is_some() {
+                                // An AIO cools the CPU only: GPU heat never reaches its radiator.
+                                c.source.sensors=vec!["cpu".into()];
                             }
                             c
                         })),
@@ -1140,7 +1171,78 @@ impl App {
                 }
             });
         });
+        card(ui, "Overview tiles", |ui| {
+            ui.label(RichText::new("The large tiles at the top of the Overview, three to a row.").font(reg(12.0)).color(DIM()));
+            let mut list = tiles(cfg);
+            let mut changed = false;
+            let n = list.len();
+            let mut action = None;
+            for (i, k) in list.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let builtin = DEFAULT_TILES.contains(&k.as_str());
+                    ui.label(RichText::new(tile_name(k, s)).font(semi(12.5)).color(if builtin || s.sensor(k).is_some() { TEXT() } else { FAINT() }));
+                    // Sensor tiles can share a name with a built-in one ("Motherboard"): show which sensor.
+                    ui.label(RichText::new(if builtin { "with load and extras" } else { k.as_str() }).font(mono(11.0)).color(FAINT()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, "", "Remove", Kind::Ghost, None, 24.0).clicked() {
+                            action = Some((i, 0));
+                        }
+                        if i + 1 < n && button(ui, "", "Down", Kind::Ghost, None, 24.0).clicked() {
+                            action = Some((i, 1));
+                        }
+                        if i > 0 && button(ui, "", "Up", Kind::Ghost, None, 24.0).clicked() {
+                            action = Some((i, -1));
+                        }
+                    });
+                });
+            }
+            match action {
+                Some((i, 0)) => { list.remove(i); changed = true; }
+                Some((i, d)) => { list.swap(i, (i as i32 + d) as usize); changed = true; }
+                None => {}
+            }
+            ui.horizontal(|ui| {
+                let mut options: Vec<(String, String)> = ["cpu", "gpu", "board"].iter().map(|k| (k.to_string(), tile_name(k, s))).collect();
+                options.extend(s.sensors.iter().map(|x| (x.id.clone(), format!("{} · {}", x.name, x.group))));
+                options.retain(|(k, _)| !list.contains(k));
+                if !options.is_empty() {
+                    egui::ComboBox::from_id_salt("add-tile").selected_text("Add a tile…").width(240.0).show_ui(ui, |ui| {
+                        for (k, label) in &options {
+                            if ui.selectable_label(false, label).clicked() {
+                                list.push(k.clone());
+                                changed = true;
+                            }
+                        }
+                    });
+                }
+                if !cfg.settings.tiles.is_empty() && button(ui, "", "Default tiles", Kind::Secondary, None, 26.0).clicked() {
+                    list = Vec::new();
+                    changed = true;
+                }
+            });
+            if changed {
+                // The default three are stored as "no choice", so later defaults still apply.
+                let v = if list == DEFAULT_TILES { Vec::new() } else { list };
+                self.sh.edit_config(|c| c.settings.tiles = v);
+            }
+        });
         card(ui, "Sensors", |ui| {
+            if st.drive_temps {
+                row(ui, "Read SSDs every", "Drive temperatures don't change fast. Curves that use them see the last reading in between", 240.0, |ui| {
+                    let mut v = st.drive_poll_s;
+                    if segmented(ui, "drive-poll", &mut v, &[(2u32, "2 s"), (5, "5 s"), (15, "15 s"), (60, "60 s")], 230.0) {
+                        self.sh.edit_config(|c| c.settings.drive_poll_s = v);
+                    }
+                });
+            }
+            if st.ddr5_temps {
+                row(ui, "Read DDR5 every", "Memory module temperatures, over the SMBus", 240.0, |ui| {
+                    let mut v = st.ddr5_poll_s;
+                    if segmented(ui, "ddr5-poll", &mut v, &[(1u32, "1 s"), (2, "2 s"), (5, "5 s"), (15, "15 s")], 230.0) {
+                        self.sh.edit_config(|c| c.settings.ddr5_poll_s = v);
+                    }
+                });
+            }
             for x in &s.sensors {
                 ui.horizontal(|ui| {
                     let mut name = cfg.sensor_names.get(&x.id).cloned().unwrap_or_default();
@@ -1538,6 +1640,8 @@ impl App {
         if self.sh.config.read().settings.auto_update && update::auto_allowed() && update::due(Duration::from_secs(24 * 3600)) {
             let c = ctx.clone();
             update::check_async(false, move || c.request_repaint());
+            // Same consent as the update check: both only read from GitHub.
+            hushcore::hw::boards::refresh();
         }
         if let Some(exe) = update::take_ready() {
             let tray = !self.visible.load(Ordering::Relaxed);
@@ -1754,5 +1858,21 @@ impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         let c = BG();
         [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
+    }
+}
+
+/// Overview tiles when the user hasn't picked any.
+const DEFAULT_TILES: [&str; 3] = ["cpu", "gpu", "board"];
+
+fn tiles(cfg: &Config) -> Vec<String> {
+    if cfg.settings.tiles.is_empty() { DEFAULT_TILES.iter().map(|k| k.to_string()).collect() } else { cfg.settings.tiles.clone() }
+}
+
+fn tile_name(key: &str, s: &Snapshot) -> String {
+    match key {
+        "cpu" => "CPU".into(),
+        "gpu" => s.sensor("gpu").map_or("GPU".into(), |g| g.name.clone()),
+        "board" => "Motherboard".into(),
+        id => s.sensor(id).map_or_else(|| id.to_string(), |x| x.name.clone()),
     }
 }

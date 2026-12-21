@@ -71,8 +71,8 @@ impl Modules {
     }
 }
 
-pub fn start() -> Poller {
-    Poller::start("ddr5", Duration::from_secs(2), || {
+pub fn start(every: Duration) -> Poller {
+    Poller::start("ddr5", every, || {
         let modules = Modules::open()?;
         let (mut last, mut failures) = (Vec::new(), 0);
         Ok(move || -> Reading {

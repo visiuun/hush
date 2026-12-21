@@ -260,6 +260,13 @@ pub struct Settings {
     pub discovered: BTreeSet<String>,
     /// Read SSD temperatures.
     pub drive_temps: bool,
+    /// Seconds between SSD reads, apart from the fan cycle (`tick_ms`).
+    pub drive_poll_s: u32,
+    /// Seconds between DDR5 reads.
+    pub ddr5_poll_s: u32,
+    /// Sensor tiles at the top of the Overview, in order: `cpu`, `gpu`, `board` or a sensor id.
+    /// Empty = the default three.
+    pub tiles: Vec<String>,
     pub tick_ms: u64,
     /// Any CPU/GPU sensor above this forces every Hush-controlled fan to 100 %.
     pub critical_temp: f32,
@@ -306,6 +313,9 @@ impl Default for Settings {
         Self {
             discovered: Default::default(),
             drive_temps: true,
+            drive_poll_s: 5,
+            ddr5_poll_s: 2,
+            tiles: Vec::new(),
             tick_ms: 1000,
             critical_temp: 90.0,
             failsafe_duty: 80.0,

@@ -188,8 +188,8 @@ fn discover() -> Vec<Drive> {
     drives
 }
 
-pub fn start() -> Poller {
-    Poller::start("storage", Duration::from_secs(5), || {
+pub fn start(every: Duration) -> Poller {
+    Poller::start("storage", every, || {
         let mut drives = discover();
         if drives.is_empty() {
             return Err("no SSD reports a temperature".into());

@@ -229,7 +229,8 @@ def same(name):
 
 def main():
     ref = sys.argv[1] if len(sys.argv) > 1 else "master"
-    sha = json.loads(fetch(f"https://api.github.com/repos/{REPO}/commits/{ref}"))["sha"]
+    commit = json.loads(fetch(f"https://api.github.com/repos/{REPO}/commits/{ref}"))
+    sha, updated = commit["sha"], commit["commit"]["committer"]["date"]
     raw = f"https://raw.githubusercontent.com/{REPO}/{sha}/{BASE}"
     ident, src = (strip_comments(fetch(raw + f)) for f in ("Identification.cs", "SuperIOHardware.cs"))
 
@@ -296,6 +297,8 @@ def main():
         "notice": "Fan header names extracted by scripts/lhm_boards.py from LibreHardwareMonitor. "
         "This file is subject to the terms of the Mozilla Public License, v. 2.0 (http://mozilla.org/MPL/2.0/).",
         "source": f"https://github.com/{REPO}/tree/{sha}/{BASE}",
+        # When LHM made that commit. Hush uses a downloaded copy only if it is newer than its own.
+        "updated": updated,
     }
     rows = ",\n".join("    " + json.dumps(b, ensure_ascii=False) for b in out)
     OUT.write_text(json.dumps(head, indent=2)[:-2] + ',\n  "boards": [\n' + rows + "\n  ]\n}\n", encoding="utf-8", newline="\n")

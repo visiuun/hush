@@ -184,6 +184,9 @@ fn main() {
             {
                 let (tx, c, h) = (tx.clone(), cc.egui_ctx.clone(), hwnd.clone());
                 TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+                    if matches!(e, TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, .. }) {
+                        tray::popup();
+                    }
                     let open = matches!(
                         e,
                         TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }

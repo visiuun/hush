@@ -2,7 +2,7 @@
 //! Lives on the engine thread only, so no locking around register access.
 
 pub mod asus;
-mod boards;
+pub mod boards;
 pub mod cpu;
 mod ddr5;
 pub mod ec;
@@ -181,8 +181,9 @@ pub struct Hub {
     pub nv_layout: Option<[u32; 3]>,
     /// Model and layout the user's opt-in is tied to.
     pub nv_key: String,
-    storage: Option<poll::Poller>,
-    ddr5: Option<poll::Poller>,
+    /// Slow sources on their own threads, with the interval each was started with (seconds).
+    storage: Option<(poll::Poller, u32)>,
+    ddr5: Option<(poll::Poller, u32)>,
     pub backends: Backends,
 }
 
@@ -302,23 +303,24 @@ impl Hub {
     }
 
     /// DDR5 temperatures go over the SMBus, so they are only read when asked for.
-    pub fn enable_ddr5(&mut self, on: bool) {
-        if on != self.ddr5.is_some() {
-            self.ddr5 = on.then(ddr5::start);
+    /// `every`: seconds between reads. A new interval restarts the worker.
+    pub fn enable_ddr5(&mut self, on: bool, every: u32) {
+        if on != self.ddr5.is_some() || self.ddr5.as_ref().is_some_and(|d| d.1 != every) {
+            self.ddr5 = on.then(|| (ddr5::start(std::time::Duration::from_secs(every.max(1) as u64)), every));
         }
     }
 
-    pub fn enable_storage(&mut self, enabled: bool) {
-        if enabled != self.storage.is_some() {
-            self.storage = enabled.then(storage::start);
+    pub fn enable_storage(&mut self, enabled: bool, every: u32) {
+        if enabled != self.storage.is_some() || self.storage.as_ref().is_some_and(|d| d.1 != every) {
+            self.storage = enabled.then(|| (storage::start(std::time::Duration::from_secs(every.max(1) as u64)), every));
         }
     }
 
     /// Optional sensor sources for the hardware list: name, working, description.
     pub fn extra_backends(&self) -> Vec<(String, bool, String)> {
-        let mut v: Vec<_> = self.storage.iter().map(|d| ("Drives", d.status())).collect();
+        let mut v: Vec<_> = self.storage.iter().map(|d| ("Drives", d.0.status())).collect();
         v.extend(self.nvfan.status().map(|s| ("GPU fans", s)));
-        v.extend(self.ddr5.as_ref().map(|d| ("DDR5", d.status())));
+        v.extend(self.ddr5.as_ref().map(|d| ("DDR5", d.0.status())));
         v.into_iter().map(|(n, (ok, text))| (n.to_string(), ok, text)).collect()
     }
 
@@ -352,7 +354,7 @@ impl Hub {
                 }
             }
         }
-        for s in self.storage.iter().chain(&self.ddr5).flat_map(|d| d.sensors()) {
+        for s in self.storage.iter().chain(&self.ddr5).flat_map(|d| d.0.sensors()) {
             push(&s.id, &s.name, &s.group, s.value);
         }
         let mut status: Option<Result<(), String>> = None;

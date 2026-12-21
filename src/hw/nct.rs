@@ -106,14 +106,7 @@ pub fn probe(slot: u8) -> Result<Option<Box<dyn SuperIo>>, String> {
             // Winbond/Nuvoton/Fintek all answer this key; only report ids that look Nuvoton.
             return if (0xC0..=0xDF).contains(&id) { Err(format!("unsupported Nuvoton chip {id:02X}{rev:02X}")) } else { Ok(None) };
         };
-        lpc.find_bars()?;
-        let base = lpc.ldn_base(HWM_LDN, 0x60);
-        if base.is_ok() && !model.is_ec() && model != Model::Nct6779D {
-            let opt = lpc.cfg_inb(IO_SPACE_LOCK)?;
-            if opt & 0x10 != 0 {
-                lpc.cfg_outb(IO_SPACE_LOCK, opt & !0x10)?;
-            }
-        }
+        let base = open_window(&lpc, model);
         exit()?;
         (model, base.map_err(|e| format!("{}: {e}", model.name()))?)
     };
@@ -122,6 +115,19 @@ pub fn probe(slot: u8) -> Result<Option<Box<dyn SuperIo>>, String> {
     } else {
         Ok(Some(Box::new(Nct::new(lpc, model, base)?)))
     }
+}
+
+/// Finds the hardware monitor's I/O window and unlocks it. Must be in config mode.
+fn open_window(lpc: &Lpc, model: Model) -> Result<u16, String> {
+    lpc.find_bars()?;
+    let base = lpc.ldn_base(HWM_LDN, 0x60)?;
+    if !model.is_ec() && model != Model::Nct6779D {
+        let opt = lpc.cfg_inb(IO_SPACE_LOCK)?;
+        if opt & 0x10 != 0 {
+            lpc.cfg_outb(IO_SPACE_LOCK, opt & !0x10)?;
+        }
+    }
+    Ok(base)
 }
 
 // =============================================================================================
@@ -195,6 +201,8 @@ pub struct Nct {
     slots: &'static [Slot],
     /// Per header: (mode register, PWM command) before takeover.
     state: BiosState,
+    /// The chip stopped answering (every register reads 0xFF) and hasn't come back yet.
+    lost: bool,
 }
 
 struct Bank<'a> {
@@ -240,7 +248,7 @@ impl Nct {
         };
         let key = format!("{}@{base:#x}", model.name());
         let b850_a = model == Model::Nct6701D && super::lpc::board().1.eq_ignore_ascii_case("ROG STRIX B850-A GAMING WIFI");
-        let me = Self { b850_a, lpc, model, base, fans, pwm_out, slots, state: BiosState::load(key, fans) };
+        let me = Self { b850_a, lpc, model, base, fans, pwm_out, slots, state: BiosState::load(key, fans), lost: false };
         let vendor = {
             let mut s = me.bank()?;
             ((s.read(0x804F)? as u16) << 8) | s.read(0x004F)? as u16
@@ -255,11 +263,51 @@ impl Nct {
         Ok(Bank { nct: self, bank: None, _g: self.lpc.lock(250)? })
     }
 
+    /// The low byte of the vendor id, the one register that never changes.
+    fn answers(&self) -> Result<bool, String> {
+        Ok(self.bank()?.read(0x004F)? == NUVOTON_VENDOR as u8)
+    }
+
+    /// Something (firmware, a vendor tool, sleep) can lock or move the monitor window behind
+    /// Hush's back, after which every register reads 0xFF. Set it up again, as at startup.
+    fn reopen(&mut self) -> Result<(), String> {
+        let lpc = &self.lpc;
+        let _g = lpc.lock(500)?;
+        lpc.key(&[0x87, 0x87])?;
+        let base = open_window(lpc, self.model);
+        lpc.key(&[0xAA])?;
+        self.base = base?;
+        Ok(())
+    }
+
+    /// Makes sure the chip answers, reopening it first if it stopped. Never records the BIOS
+    /// state or reports readings from a chip that reads 0xFF.
+    fn live(&mut self) -> Result<(), String> {
+        if !self.answers()? {
+            let r = self.reopen();
+            let back = r.is_ok() && self.answers()?;
+            if !back {
+                if !self.lost {
+                    self.lost = true;
+                    crate::log(format!("{} stopped answering (registers read 0xFF); retrying{}", self.name(), r.err().map(|e| format!(": {e}")).unwrap_or_default()));
+                }
+                return Err("the chip stopped answering, retrying".into());
+            }
+            crate::log(format!("{} stopped answering; set it up again and it's back", self.name()));
+            self.lost = false;
+        } else if self.lost {
+            crate::log(format!("{} is answering again", self.name()));
+            self.lost = false;
+        }
+        Ok(())
+    }
+
     fn set_duty(&mut self, i: usize, pct: f32) -> Result<(), String> {
         if self.b850_a && i == B850_A_OPT {
             return Err("CPU_OPT is linked to CPU_FAN".into());
         }
         let raw = (pct.clamp(0.0, 100.0) * 2.55).round() as u8;
+        self.live()?;
         let mut s = self.bank()?;
         let mode = s.read(FAN_MODE[i])?;
         let cur = if self.state.is_taken(i) { None } else { Some(vec![mode, s.read(PWM_CMD[i])?]) };
@@ -326,6 +374,7 @@ impl SuperIo for Nct {
     }
 
     fn read(&mut self) -> Result<ChipReading, String> {
+        self.live()?;
         let mut s = self.bank()?;
         let mut r = ChipReading::default();
         for i in 0..self.fans {
@@ -343,7 +392,7 @@ impl SuperIo for Nct {
             for (reg, key, name) in NCT6701D_TEMPS {
                 let raw = s.read(reg)?;
                 // Unconnected / invalid codes.
-                if !matches!(raw, 0x00 | 0xA0 | 0x7E..=0x80) {
+                if !matches!(raw, 0x00 | 0xA0 | 0x7E..=0x80 | 0xFF) {
                     r.temps.push(TempReading { key: key.into(), name: name.into(), value: raw as i8 as f32 });
                 }
             }

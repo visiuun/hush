@@ -1,0 +1,58 @@
+name: LHM board names
+
+# Regenerates assets/boards/lhm.json from LibreHardwareMonitor every week. A change is pushed to
+# the lhm-boards branch and announced in an issue for review; nothing reaches main (and the app,
+# which downloads the list from main) until it is merged by hand.
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Regenerate
+        run: python scripts/lhm_boards.py master 2> notes.txt; tail -n 1 notes.txt
+        env:
+          PYTHONUTF8: "1"
+      - name: Push for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet assets/boards/lhm.json; then echo "No change"; exit 0; fi
+          # Only the LHM commit (source, date) moved: nothing for anyone to review.
+          real=$(git diff -U0 assets/boards/lhm.json | grep '^[+-] ' | grep -cv '"source"\|"updated"' || true)
+          if [ "$real" = 0 ]; then echo "Only the LHM commit changed"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C lhm-boards
+          git commit -am "Board names from LibreHardwareMonitor $(grep -o '"updated": "[^"]*' assets/boards/lhm.json | cut -d'"' -f4)"
+          git push --force origin lhm-boards
+          {
+            echo "LibreHardwareMonitor changed its board mappings. The regenerated list is on the \`lhm-boards\` branch:"
+            echo
+            echo "https://github.com/${{ github.repository }}/compare/main...lhm-boards"
+            echo
+            echo "Merge it into main after a look, and Hush picks it up within a day (from the next start). Converter notes:"
+            echo
+            echo '```'
+            head -c 60000 notes.txt
+            echo '```'
+          } > body.md
+          open=$(gh issue list --state open --label lhm-boards --json number --jq '.[0].number')
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body-file body.md
+          else
+            gh label create lhm-boards --color C5DEF5 --description "Board names from LibreHardwareMonitor" 2>/dev/null || true
+            gh issue create --title "Board names: LibreHardwareMonitor changed" --label lhm-boards --body-file body.md
+          fi

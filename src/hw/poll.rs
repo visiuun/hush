@@ -6,7 +6,8 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Readings older than this are dropped: a curve must not follow a frozen temperature.
+/// Readings older than this (or three missed rounds, for slow intervals) are dropped: a curve
+/// must not follow a frozen temperature.
 const STALE: Duration = Duration::from_secs(15);
 
 struct Report {
@@ -15,7 +16,7 @@ struct Report {
     at: Instant,
 }
 
-pub struct Poller(Arc<Mutex<Report>>);
+pub struct Poller(Arc<Mutex<Report>>, Duration);
 
 /// One round of readings and a line for the hardware list.
 pub type Reading = Result<(Vec<Sensor>, String), String>;
@@ -52,18 +53,18 @@ impl Poller {
         if let Err(e) = spawned {
             shared.lock().status = Err(e.to_string());
         }
-        Self(shared)
+        Self(shared, STALE.max(every * 3))
     }
 
     pub fn sensors(&self) -> Vec<Sensor> {
         let r = self.0.lock();
-        if r.at.elapsed() > STALE { Vec::new() } else { r.sensors.clone() }
+        if r.at.elapsed() > self.1 { Vec::new() } else { r.sensors.clone() }
     }
 
     pub fn status(&self) -> (bool, String) {
         let r = self.0.lock();
         match &r.status {
-            Ok(_) if r.at.elapsed() > STALE => (false, "not answering".into()),
+            Ok(_) if r.at.elapsed() > self.1 => (false, "not answering".into()),
             Ok(s) => (true, s.clone()),
             Err(e) => (false, e.clone()),
         }

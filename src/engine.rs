@@ -266,6 +266,7 @@ pub struct Engine {
     builtin: Vec<String>,
     /// Why GPU fan control stopped, so it is announced once.
     gpu_fault: Option<String>,
+    chip_lost: bool,
 }
 
 impl Engine {
@@ -313,6 +314,7 @@ impl Engine {
                     nbfc_asked: false,
                     builtin: Vec::new(),
                     gpu_fault: None,
+                    chip_lost: false,
                 };
                 e.run();
             })
@@ -349,7 +351,7 @@ impl Engine {
             last = now;
 
             self.sync_config(now);
-            self.hub.enable_ddr5(self.cfg.settings.ddr5_temps);
+            self.hub.enable_ddr5(self.cfg.settings.ddr5_temps, self.cfg.settings.ddr5_poll_s);
             let nv = self.cfg.settings.nvfan_enabled(&self.hub.nv_key);
             self.hub.enable_nvfan(nv);
             self.hub.read(&mut sensors, &mut fans, &mut extra);
@@ -358,6 +360,20 @@ impl Engine {
                 self.alert(format!("GPU fans are back with the driver: {}", fault.as_deref().unwrap_or_default()));
             }
             self.gpu_fault = fault;
+            // The motherboard controller stopped answering (fans drop out of the list meanwhile).
+            let lost = match (&self.hub.backends.superio, self.hub.chip_name()) {
+                (Err(e), Some(_)) => Some(e.clone()),
+                _ => None,
+            };
+            if lost.is_some() != self.chip_lost {
+                self.chip_lost = lost.is_some();
+                let msg = match lost {
+                    Some(e) => format!("Lost contact with the fan controller ({e}). The fans keep their last speed while Hush retries"),
+                    None => "The fan controller is answering again".to_string(),
+                };
+                crate::log(&msg);
+                self.alert(msg);
+            }
             if !fans.iter().any(|f| f.gpu_limits.is_some()) {
                 self.ctl.retain(|id, _| !id.starts_with("gpu.fan"));
                 self.overrides.retain(|id, _| !id.starts_with("gpu.fan"));
@@ -432,7 +448,7 @@ impl Engine {
             self.sh.history.write().cap = self.cfg.settings.history_minutes as usize * 60_000 / self.cfg.settings.tick_ms.max(250) as usize;
             self.dirty_since = Some(now);
         }
-        self.hub.enable_storage(self.cfg.settings.drive_temps);
+        self.hub.enable_storage(self.cfg.settings.drive_temps, self.cfg.settings.drive_poll_s);
         if self.dirty_since.is_some_and(|t| now - t > Duration::from_millis(800)) {
             self.dirty_since = None;
             if let Err(e) = self.cfg.save() {

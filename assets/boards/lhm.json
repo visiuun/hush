@@ -1,6 +1,7 @@
 {
   "notice": "Fan header names extracted by scripts/lhm_boards.py from LibreHardwareMonitor. This file is subject to the terms of the Mozilla Public License, v. 2.0 (http://mozilla.org/MPL/2.0/).",
   "source": "https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/tree/5e7d4eb9c2a9fbc4f74ebcbec4355109ebe1d2fc/LibreHardwareMonitorLib/Hardware/Motherboard/",
+  "updated": "2026-12-19T15:48:09Z",
   "boards": [
     {"board": "970A-DS3P", "chips": ["IT8613E", "IT8620E", "IT8625E", "IT8628E", "IT8631E", "IT8638E", "IT8655E", "IT8665E", "IT8686E", "IT8688E", "IT8689E", "IT8696E", "IT8721F", "IT8728F", "IT8772E"], "fans": ["CPU Fan", "System Fan 1", "System Fan 2", null, "Power Fan"]},
     {"board": "970A-DS3P FX", "chips": ["IT8613E", "IT8620E", "IT8625E", "IT8628E", "IT8631E", "IT8638E", "IT8655E", "IT8665E", "IT8686E", "IT8688E", "IT8689E", "IT8696E", "IT8721F", "IT8728F", "IT8772E"], "fans": ["CPU Fan", "System Fan 1", "System Fan 2", null, "Power Fan"]},
