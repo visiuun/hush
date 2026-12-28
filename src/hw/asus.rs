@@ -393,6 +393,19 @@ impl SuperIo for Asus {
         }
     }
 
+    /// The firmware may be back in its default mode: send ours again.
+    fn resumed(&mut self) {
+        for f in &mut self.fans {
+            f.full = false;
+        }
+        if let (Some(p), Some(m)) = (self.policy, self.mode) {
+            if let Err(e) = self.acpi.set(p.dev(), &p.value(m).to_le_bytes()) {
+                crate::log(format!("ASUS mode after sleep: {e}"));
+            }
+            self.set_full(m == PlatformMode::Full);
+        }
+    }
+
     fn restore_all(&mut self) {
         if self.any_manual() || self.mode.is_some() || self.state.is_taken(0) {
             let _ = self.hand_back();

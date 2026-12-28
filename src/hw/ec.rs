@@ -479,6 +479,11 @@ impl SuperIo for Ec {
         self.manual[i]
     }
 
+    /// The EC may have cleared its manual mode bits: the next write takes control again.
+    fn resumed(&mut self) {
+        self.initialized = false;
+    }
+
     fn restore_all(&mut self) {
         if self.manual.iter().any(|&m| m) || self.initialized {
             let _ = self.release_all();

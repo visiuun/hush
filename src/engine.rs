@@ -348,6 +348,13 @@ impl Engine {
             next = Instant::now() + tick;
             let now = Instant::now();
             let dt = (now - last).as_secs_f32().clamp(0.05, 5.0);
+            if slept(now - last) {
+                crate::log(format!("no tick for {} s (sleep?), setting the fans up again", (now - last).as_secs()));
+                self.hub.resumed();
+                for c in self.ctl.values_mut() {
+                    c.written = None;
+                }
+            }
             last = now;
 
             self.sync_config(now);
@@ -1030,6 +1037,12 @@ impl crate::config::FanInfo {
     }
 }
 
+/// Ticks are at most 5 s apart, so a longer gap means the PC (or just Hush) was suspended.
+/// Setting the fans up again is harmless if it wasn't.
+fn slept(gap: Duration) -> bool {
+    gap > Duration::from_secs(15)
+}
+
 /// Critical from `limit` on, until it drops more than 5 °C below.
 fn over_limit(was: bool, t: f32, limit: f32) -> bool {
     t >= if was { limit - 5.0 } else { limit }
@@ -1059,6 +1072,12 @@ fn gpu_release_view(target: Option<f32>, available: bool, rpm: Option<f32>, mode
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_ticks_are_not_sleep() {
+        assert!(!slept(Duration::from_secs(5)) && !slept(Duration::from_secs(15)));
+        assert!(slept(Duration::from_secs(16)));
+    }
 
     #[test]
     fn gpu_hot_has_a_hold_band() {

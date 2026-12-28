@@ -1,4 +1,4 @@
-//! Fan header names per motherboard, extracted from LibreHardwareMonitor by
+//! Fan header and temperature names per motherboard, extracted from LibreHardwareMonitor by
 //! `scripts/lhm_boards.py` (asset under MPL-2.0).
 //!
 //! Display names only: they never decide whether a header can be driven, counts as a pump or
@@ -9,12 +9,23 @@
 //! takes effect at the next start.
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 struct Layout {
     board: String,
     chips: Vec<String>,
     fans: Vec<Option<String>>,
+    /// Temperature names by Hush's sensor key ("systin", "temp1", …).
+    #[serde(default)]
+    temps: BTreeMap<String, String>,
+}
+
+/// What a board calls its fan headers (by index) and temperatures (by sensor key).
+#[derive(Default)]
+pub struct Names {
+    pub fans: Vec<Option<String>>,
+    pub temps: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -50,10 +61,10 @@ fn table() -> Option<Table> {
     }
 }
 
-/// Header names by fan index for `board` with the controller `chip` ("Nuvoton NCT6798D @ 0x290").
-pub fn names(board: &str, chip: &str) -> Option<Vec<Option<String>>> {
+/// Header and temperature names for `board` with the controller `chip` ("Nuvoton NCT6798D @ 0x290").
+pub fn names(board: &str, chip: &str) -> Option<Names> {
     let chip = chip.split_whitespace().nth(1)?.replace('-', "");
-    table()?.boards.into_iter().find(|b| b.board.eq_ignore_ascii_case(board.trim()) && b.chips.contains(&chip)).map(|b| b.fans)
+    table()?.boards.into_iter().find(|b| b.board.eq_ignore_ascii_case(board.trim()) && b.chips.contains(&chip)).map(|b| Names { fans: b.fans, temps: b.temps })
 }
 
 /// Downloads the reviewed list from `main` in the background, at most once a day, and keeps it
@@ -96,12 +107,22 @@ mod tests {
     #[test]
     fn names_need_the_exact_board_and_controller() {
         let n = names("b550 aorus master", "ITE IT8688E @ 0xa40").unwrap();
-        assert_eq!(n[0].as_deref(), Some("CPU Fan"));
+        assert_eq!(n.temps["temp5"], "VRM MOS");
+        assert_eq!(n.fans[0].as_deref(), Some("CPU Fan"));
         let n = names("B550 AORUS MASTER", "ITE IT8792E @ 0xa60").unwrap();
-        assert_eq!(n[0].as_deref(), Some("System Fan 5 / Pump"));
+        assert_eq!(n.fans[0].as_deref(), Some("System Fan 5 / Pump"));
         assert!(names("B550 AORUS", "ITE IT8688E @ 0xa40").is_none());
         assert!(names("B550 AORUS MASTER", "Nuvoton NCT6798D @ 0x290").is_none());
         assert!(names("", "CHUWI AuBox").is_none());
+    }
+
+    /// The four sensors DejikoRU checked on the board (issue #3) are what the import must give.
+    #[test]
+    fn imported_temperatures_match_the_verified_board() {
+        let n = names("ROG STRIX B850-A GAMING WIFI", "Nuvoton NCT6701D @ 0x290").unwrap();
+        for (key, name) in [("systin", "Motherboard"), ("vrm", "VRM"), ("cpu_package", "CPU Package"), ("cpu_board", "CPU (Board)")] {
+            assert_eq!(n.temps[key], name);
+        }
     }
 
     #[test]

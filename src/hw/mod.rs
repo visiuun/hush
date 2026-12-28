@@ -146,6 +146,8 @@ pub trait SuperIo {
     fn set_mode(&mut self, _mode: Option<PlatformMode>) -> Result<(), String> {
         Ok(())
     }
+    /// The PC was asleep: the firmware may have dropped whatever was set up once at takeover.
+    fn resumed(&mut self) {}
     fn restore_all(&mut self);
     fn dump(&mut self) -> Result<String, String>;
 }
@@ -158,13 +160,13 @@ struct Board {
     prefix: String,
     last: Option<ChipReading>,
     failures: u32,
-    /// Header names for this motherboard from LibreHardwareMonitor.
-    names: Vec<Option<String>>,
+    /// Header and temperature names for this motherboard from LibreHardwareMonitor.
+    names: boards::Names,
 }
 
 impl Board {
     fn header(&self, i: usize) -> String {
-        match self.names.get(i).cloned().flatten() {
+        match self.names.fans.get(i).cloned().flatten() {
             Some(n) => n,
             None if self.first == 0 => self.chip.label(i),
             None => format!("Fan {}", self.first + i + 1),
@@ -234,7 +236,7 @@ fn detect_laptop(driver: bool, chips: &mut Vec<Box<dyn SuperIo>>, report: &mut V
 }
 
 fn describe(boards: &[Board]) -> String {
-    let names = |b: &Board| if b.names.is_empty() { "" } else { " · names from LibreHardwareMonitor" };
+    let names = |b: &Board| if b.names.fans.is_empty() && b.names.temps.is_empty() { "" } else { " · names from LibreHardwareMonitor" };
     boards.iter().map(|b| format!("{} · {} headers{}", b.chip.name(), b.chip.fans(), names(b))).collect::<Vec<_>>().join(" + ")
 }
 
@@ -386,7 +388,7 @@ impl Hub {
                         have_cpu = true;
                     }
                     for t in &r.temps {
-                        push(&format!("{}.{}", b.prefix, t.key), &t.name, "Motherboard", t.value);
+                        push(&format!("{}.{}", b.prefix, t.key), b.names.temps.get(&t.key).unwrap_or(&t.name), "Motherboard", t.value);
                     }
                     for i in 0..b.chip.fans() {
                         fans.push(Fan {
@@ -459,6 +461,12 @@ impl Hub {
     /// Forwards the wanted firmware mode to every backend; returns the errors.
     pub fn set_mode(&mut self, mode: Option<PlatformMode>) -> Vec<String> {
         self.boards.iter_mut().filter_map(|b| b.chip.set_mode(mode).err().map(|e| format!("{}: {e}", b.chip.name()))).collect()
+    }
+
+    pub fn resumed(&mut self) {
+        for b in &mut self.boards {
+            b.chip.resumed();
+        }
     }
 
     pub fn restore_all(&mut self) {
