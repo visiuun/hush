@@ -1,7 +1,9 @@
 //! Win32 helpers: elevation, startup task, fullscreen / idle detection, single instance.
 
+use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -259,4 +261,76 @@ pub fn system_light_theme() -> bool {
         .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
         .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
         .is_ok_and(|v| v != 0)
+}
+
+static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
+static DISPLAY_WOKE: AtomicBool = AtomicBool::new(false);
+
+/// 0 = off, 1 = on, 2 = dimmed. Windows also reports the current state on registration.
+fn display_state(state: u32) {
+    if state == 0 {
+        DISPLAY_OFF.store(true, Ordering::Release);
+    } else if DISPLAY_OFF.swap(false, Ordering::AcqRel) {
+        DISPLAY_WOKE.store(true, Ordering::Release);
+    }
+}
+
+unsafe extern "system" fn on_display(_: *const c_void, _: u32, setting: *const c_void) -> u32 {
+    // POWERBROADCAST_SETTING: GUID (16 bytes), data length, data.
+    if !setting.is_null() {
+        let p = setting.cast::<u8>();
+        unsafe {
+            if p.add(16).cast::<u32>().read_unaligned() >= 4 {
+                display_state(p.add(20).cast::<u32>().read_unaligned());
+            }
+        }
+    }
+    0
+}
+
+/// Notes when the display comes back on. Modern Standby always turns it off, and unlike the
+/// classic suspend messages this needs no window.
+pub fn watch_display() {
+    use windows::Win32::System::Power::{DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, PowerSettingRegisterNotification};
+    use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
+    const CONSOLE_DISPLAY_STATE: windows::core::GUID = windows::core::GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+    let params = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(on_display), Context: std::ptr::null_mut() };
+    let mut handle = std::ptr::null_mut();
+    // Registered for as long as Hush runs.
+    let r = unsafe { PowerSettingRegisterNotification(&CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_CALLBACK, HANDLE(&params as *const _ as *mut c_void), &mut handle) };
+    if r.is_err() {
+        crate::log(format!("no display notifications: {r:?}"));
+    }
+}
+
+/// True once after the display came back on.
+pub fn display_woke() -> bool {
+    DISPLAY_WOKE.swap(false, Ordering::AcqRel)
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    #[test]
+    fn only_off_then_on_is_a_wake() {
+        display_state(1);
+        display_state(2);
+        display_state(1);
+        assert!(!display_woke());
+        display_state(0);
+        assert!(!display_woke());
+        display_state(1);
+        assert!(display_woke() && !display_woke());
+    }
+
+    /// Windows reports the current state on registration, so no need to blank the screen.
+    #[test]
+    #[ignore = "needs a display that is on; run alone"]
+    fn windows_reports_the_display_state() {
+        DISPLAY_OFF.store(true, Ordering::Release);
+        watch_display();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(display_woke());
+    }
 }

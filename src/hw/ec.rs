@@ -160,6 +160,17 @@ struct Io {
     words: bool,
 }
 
+impl WriteMode {
+    /// What the register should hold, given what it holds now.
+    fn result(self, now: u16, v: u16) -> u16 {
+        match self {
+            WriteMode::Set => v,
+            WriteMode::And => now & v,
+            WriteMode::Or => now | v,
+        }
+    }
+}
+
 impl Io {
     fn lock(&self) -> Result<MutexGuard<'_>, String> {
         self.mutex.lock(500).ok_or_else(|| "EC busy (another tool is holding it)".to_string())
@@ -235,12 +246,8 @@ impl Io {
     }
 
     fn write_mode(&self, reg: u8, v: u16, mode: WriteMode) -> Result<(), String> {
-        let v = match mode {
-            WriteMode::Set => v,
-            WriteMode::And => self.read(reg)? & v,
-            WriteMode::Or => self.read(reg)? | v,
-        };
-        self.write(reg, v)
+        let now = if matches!(mode, WriteMode::Set) { 0 } else { self.read(reg)? };
+        self.write(reg, mode.result(now, v))
     }
 }
 
@@ -249,6 +256,8 @@ pub struct Ec {
     cfg: Config,
     manual: Vec<bool>,
     initialized: bool,
+    /// The EC had cleared a manual mode bit at the last check (so it is logged once).
+    dropped: std::cell::Cell<bool>,
     state: BiosState,
     mismatch: Option<String>,
     /// Per fan: the last accepted (duty, rpm) and how many ticks a jump has been held back.
@@ -316,7 +325,7 @@ pub fn probe(driver: bool) -> Result<Option<Box<dyn SuperIo>>, String> {
     let mismatch = (!model.is_empty() && !prod.is_empty() && !prod.contains(&model) && !model.contains(&prod))
         .then(|| format!("config is for {}, this is {product}", cfg.notebook_model));
     let n = cfg.fan_configurations.len();
-    let mut ec = Ec { io, cfg, manual: vec![false; n], initialized: false, state: BiosState::load("ec".into(), n), mismatch, last: vec![None; n], held: vec![0; n] };
+    let mut ec = Ec { io, cfg, manual: vec![false; n], initialized: false, dropped: Default::default(), state: BiosState::load("ec".into(), n), mismatch, last: vec![None; n], held: vec![0; n] };
     // Left in manual mode by a run that didn't exit cleanly.
     if (0..n).any(|i| ec.state.is_taken(i)) {
         let _ = ec.release_all();
@@ -382,6 +391,29 @@ impl Ec {
         for w in self.cfg.register_write_configurations.iter().filter(|w| w.write_occasion == occasion) {
             self.io.write_mode(w.register, w.value, w.write_mode)?;
         }
+        Ok(())
+    }
+
+    /// Some firmware clears the manual mode bits of a single fan (Modern Standby does), and then
+    /// ignores the speeds written for it. Sets the missing bits again. Only bit masks are
+    /// checked: a plain value may legitimately read back as something else.
+    fn keep_manual(&self) -> Result<(), String> {
+        let mut dropped = Vec::new();
+        for w in &self.cfg.register_write_configurations {
+            if w.write_occasion != Occasion::OnInitialization || matches!(w.write_mode, WriteMode::Set) {
+                continue;
+            }
+            let now = self.io.read(w.register)?;
+            // Read twice: a garbled read must not be written back.
+            if w.write_mode.result(now, w.value) != now && self.io.read(w.register)? == now {
+                self.io.write(w.register, w.write_mode.result(now, w.value))?;
+                dropped.push(format!("{:#04x} was {now:#04x}", w.register));
+            }
+        }
+        if !dropped.is_empty() && !self.dropped.get() {
+            crate::log(format!("the EC had dropped manual fan control ({}), set it again", dropped.join(", ")));
+        }
+        self.dropped.set(!dropped.is_empty());
         Ok(())
     }
 
@@ -467,6 +499,8 @@ impl SuperIo for Ec {
         if !self.initialized {
             self.register_writes(Occasion::OnInitialization)?;
             self.initialized = true;
+        } else {
+            self.keep_manual()?;
         }
         self.register_writes(Occasion::OnWriteFanSpeed)?;
         let f = &self.cfg.fan_configurations[i];
@@ -482,6 +516,13 @@ impl SuperIo for Ec {
     /// The EC may have cleared its manual mode bits: the next write takes control again.
     fn resumed(&mut self) {
         self.initialized = false;
+    }
+
+    fn rearm(&mut self) -> bool {
+        if let Err(e) = self.release_all() {
+            crate::log(format!("handing the fans to the EC: {e}"));
+        }
+        true
     }
 
     fn restore_all(&mut self) {
@@ -529,6 +570,18 @@ mod tests {
         assert_eq!(src.rpm(255, false), 0.0);
         assert!((f.to_pct(82) - 99.9).abs() < 0.01);
         assert_eq!(f.to_pct(255), 0.0);
+    }
+
+    #[test]
+    fn dropped_manual_bits_are_noticed() {
+        let cfg = parse(include_str!("../../assets/laptops/HP ENVY x360 Convertible 15-eu0xxx.json")).unwrap();
+        let init: Vec<_> = cfg.register_write_configurations.iter().filter(|w| w.write_occasion == Occasion::OnInitialization).collect();
+        assert_eq!(init.iter().map(|w| w.register).collect::<Vec<_>>(), [0x93, 0x81]);
+        for w in init {
+            assert_eq!(w.write_mode.result(0x05, w.value), 0x15);
+            assert_eq!(w.write_mode.result(0x15, w.value), 0x15);
+            assert_eq!(w.reset_write_mode.result(0x15, w.reset_value), 0x05);
+        }
     }
 
     #[test]

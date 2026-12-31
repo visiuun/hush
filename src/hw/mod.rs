@@ -148,6 +148,11 @@ pub trait SuperIo {
     }
     /// The PC was asleep: the firmware may have dropped whatever was set up once at takeover.
     fn resumed(&mut self) {}
+    /// A fan stalled: hand all fans to the firmware, to be taken over again a moment later.
+    /// False if that wouldn't help on this backend (nothing was done).
+    fn rearm(&mut self) -> bool {
+        false
+    }
     fn restore_all(&mut self);
     fn dump(&mut self) -> Result<String, String>;
 }
@@ -289,6 +294,13 @@ impl Hub {
         let nv_layout = gpus.first().filter(|g| g.uses_nvml()).and_then(|_| nvfan::Fans::open().ok()).map(|f| f.layout());
         let nv_key = nv_layout.map(|[n, lo, hi]| format!("nvml/{}/{n}/{lo}/{hi}", gpus[0].name)).unwrap_or_default();
         Self { boards, cpu, gpus, nvfan: nvfan::Session::default(), nv_layout, nv_key, storage: None, ddr5: None, backends: Backends { superio: sio, cpu: cpu_s, gpu: gpu_s } }
+    }
+
+    #[cfg(test)]
+    pub fn simulated(chip: Box<dyn SuperIo>) -> Self {
+        let board = Board { chip, first: 0, prefix: "mb".into(), last: None, failures: 0, names: Default::default() };
+        let backends = Backends { superio: Ok("simulated".into()), cpu: Err(String::new()), gpu: Err(String::new()) };
+        Self { boards: vec![board], cpu: None, gpus: Vec::new(), nvfan: nvfan::Session::default(), nv_layout: None, nv_key: String::new(), storage: None, ddr5: None, backends }
     }
 
     /// Why NVIDIA fan control is switched on but not active.
@@ -467,6 +479,11 @@ impl Hub {
         for b in &mut self.boards {
             b.chip.resumed();
         }
+    }
+
+    /// Hands the controller of a stalled fan to the firmware (see `SuperIo::rearm`).
+    pub fn rearm(&mut self, fan: &str) -> bool {
+        self.locate(fan).is_ok_and(|(b, _)| self.boards[b].chip.rearm())
     }
 
     pub fn restore_all(&mut self) {

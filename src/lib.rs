@@ -13,6 +13,10 @@ pub mod winutil;
 /// Appends a timestamped line to `%APPDATA%\Hush\hush.log` (kept under ~256 KB).
 pub fn log(msg: impl AsRef<str>) {
     use std::io::Write;
+    // Tests must not write to the user's log.
+    if cfg!(test) {
+        return;
+    }
     let path = config::dir().join("hush.log");
     let _ = std::fs::create_dir_all(config::dir());
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {

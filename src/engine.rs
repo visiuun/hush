@@ -210,6 +210,10 @@ struct Ctl {
     written_at: Option<Instant>,
     lost_ticks: u32,
     stall_ticks: u32,
+    /// This stall was reported, and how often (and when last) Hush tried to end it.
+    stall_noted: bool,
+    rearms: u32,
+    rearmed_at: Option<Instant>,
     seen_spinning: bool,
     eff_temp: Option<f32>,
     /// The card is hot: its fans run at full speed until it cools down.
@@ -267,6 +271,8 @@ pub struct Engine {
     /// Why GPU fan control stopped, so it is announced once.
     gpu_fault: Option<String>,
     chip_lost: bool,
+    /// The laptop fans are with the firmware until then, to end a stall.
+    retake_at: Option<Instant>,
 }
 
 impl Engine {
@@ -315,6 +321,7 @@ impl Engine {
                     builtin: Vec::new(),
                     gpu_fault: None,
                     chip_lost: false,
+                    retake_at: None,
                 };
                 e.run();
             })
@@ -324,6 +331,7 @@ impl Engine {
 
     fn run(&mut self) {
         let (mut sensors, mut fans, mut extra) = (Vec::new(), Vec::new(), hw::Extra::default());
+        crate::winutil::watch_display();
         let mut last = Instant::now();
         let mut next = Instant::now();
         loop {
@@ -348,8 +356,14 @@ impl Engine {
             next = Instant::now() + tick;
             let now = Instant::now();
             let dt = (now - last).as_secs_f32().clamp(0.05, 5.0);
-            if slept(now - last) {
-                crate::log(format!("no tick for {} s (sleep?), setting the fans up again", (now - last).as_secs()));
+            // In Modern Standby Hush can keep ticking, so the display coming back counts too.
+            let woke = crate::winutil::display_woke();
+            if slept(now - last) || woke {
+                crate::log(if slept(now - last) {
+                    format!("no tick for {} s (sleep?), setting the fans up again", (now - last).as_secs())
+                } else {
+                    "the display is back on (standby?), setting the fans up again".to_string()
+                });
                 self.hub.resumed();
                 for c in self.ctl.values_mut() {
                     c.written = None;
@@ -597,6 +611,8 @@ impl Engine {
         let mut writes: Vec<(String, Option<f32>)> = Vec::new();
         let mut new_alerts = Vec::new();
         let mut gpu_stall = false;
+        let mut rearm: Option<String> = None;
+        let retaking = self.retake_at.is_some_and(|t| t > now);
         for f in fans {
             let info = self.cfg.fans.get(&f.id).cloned().unwrap_or_default();
             let calib = info.calibration.clone();
@@ -768,6 +784,10 @@ impl Engine {
                 ctl.stall_ticks += 1;
             } else {
                 ctl.stall_ticks = 0;
+                ctl.stall_noted = false;
+                if rpm >= 1.0 {
+                    ctl.rearms = 0;
+                }
             }
             let stalled = ctl.stall_ticks as f32 * dt > 8.0;
             if stalled && f.gpu_limits.is_some() && cmd.is_some() {
@@ -776,14 +796,26 @@ impl Engine {
                 gpu_stall = true;
                 new_alerts.push(format!("{}: GPU fan stalled, requesting driver control", f.default_name));
             }
-            if stalled && ctl.stall_ticks as f32 * dt <= 8.0 + dt * 1.5 && self.cfg.settings.notify_stall {
-                new_alerts.push(format!("{} looks stalled (0 RPM at {:.0} %)", info.name_or(&f.default_name), cmd.unwrap_or(f.duty)));
+            if stalled && !ctl.stall_noted {
+                ctl.stall_noted = true;
+                let msg = format!("{} looks stalled (0 RPM at {:.0} %)", info.name_or(&f.default_name), cmd.unwrap_or(f.duty));
+                crate::log(&msg);
+                if self.cfg.settings.notify_stall {
+                    new_alerts.push(msg);
+                }
+            }
+            if stalled && f.builtin && cmd.is_some() && calibrating.is_none() && rearm.is_none() && may_rearm(ctl.rearms, ctl.rearmed_at.map(|t| now - t)) {
+                ctl.rearms += 1;
+                ctl.rearmed_at = Some(now);
+                rearm = Some(f.id.clone());
             }
 
             // 5. Write only when the register value changes (or every 10 s to reassert).
             let raw = cmd.map(|d| (d.clamp(0.0, 100.0) * 2.55).round() as u8);
             let stale = ctl.written_at.is_none_or(|t| now - t > Duration::from_secs(10));
-            if f.controllable && (ctl.written != Some(raw) || (raw.is_some() && stale)) {
+            if retaking && f.builtin {
+                ctl.written = None;
+            } else if f.controllable && (ctl.written != Some(raw) || (raw.is_some() && stale)) {
                 writes.push((f.id.clone(), cmd));
                 ctl.written = Some(raw);
                 ctl.written_at = Some(now);
@@ -813,6 +845,17 @@ impl Engine {
         if gpu_stall {
             self.hub.suspend_gpu();
             writes.retain(|(id,_)| !id.starts_with("gpu.fan"));
+        }
+        if let Some(id) = rearm.filter(|id| self.hub.rearm(id)) {
+            let name = views.iter().find(|v| v.id == id).map_or(id.as_str(), |v| &v.name);
+            crate::log(format!("{name}: handing the fans to the firmware for a moment, then taking control again"));
+            self.retake_at = Some(now + Duration::from_secs(3));
+            for f in fans.iter().filter(|f| f.builtin) {
+                writes.retain(|(w, _)| *w != f.id);
+                if let Some(c) = self.ctl.get_mut(&f.id) {
+                    c.written = None;
+                }
+            }
         }
         for (id, e) in self.hub.set_many(&writes) {
             let name = views.iter().find(|v: &&FanView| v.id == id).map_or(id.as_str(), |v| &v.name);
@@ -1043,6 +1086,12 @@ fn slept(gap: Duration) -> bool {
     gap > Duration::from_secs(15)
 }
 
+/// A stalled laptop fan gets three tries, a minute apart. After that it is probably blocked
+/// or broken, and interrupting the other fan again won't help.
+fn may_rearm(tries: u32, since_last: Option<Duration>) -> bool {
+    tries < 3 && since_last.is_none_or(|t| t > Duration::from_secs(60))
+}
+
 /// Critical from `limit` on, until it drops more than 5 °C below.
 fn over_limit(was: bool, t: f32, limit: f32) -> bool {
     t >= if was { limit - 5.0 } else { limit }
@@ -1077,6 +1126,134 @@ mod tests {
     fn slow_ticks_are_not_sleep() {
         assert!(!slept(Duration::from_secs(5)) && !slept(Duration::from_secs(15)));
         assert!(slept(Duration::from_secs(16)));
+    }
+
+    /// An EC whose second fan ignores its speed from `break_at` on, until control was handed
+    /// back and taken again (never, if `dead`).
+    struct FakeEc {
+        duty: [Option<f32>; 2],
+        broken: bool,
+        dead: bool,
+        rearms: Arc<AtomicU64>,
+    }
+
+    impl hw::SuperIo for FakeEc {
+        fn name(&self) -> String {
+            "fake".into()
+        }
+        fn fans(&self) -> usize {
+            2
+        }
+        fn builtin(&self) -> bool {
+            true
+        }
+        fn read(&mut self) -> Result<hw::ChipReading, String> {
+            let duty: Vec<f32> = (0..2).map(|i| if i == 1 && self.broken { 0.0 } else { self.duty[i].unwrap_or(0.0) }).collect();
+            Ok(hw::ChipReading { rpm: duty.iter().map(|d| Some(d * 50.0)).collect(), duty, ..Default::default() })
+        }
+        fn apply(&mut self, i: usize, duty: Option<f32>) -> Result<(), String> {
+            // 12.0 is the test's cue for the firmware dropping fan 2.
+            self.broken |= duty == Some(12.0);
+            self.duty[i] = duty;
+            Ok(())
+        }
+        fn is_manual(&self, i: usize) -> bool {
+            self.duty[i].is_some()
+        }
+        fn rearm(&mut self) -> bool {
+            self.rearms.fetch_add(1, Ordering::Relaxed);
+            self.duty = [None; 2];
+            self.broken = self.dead;
+            true
+        }
+        fn restore_all(&mut self) {}
+        fn dump(&mut self) -> Result<String, String> {
+            Ok(String::new())
+        }
+    }
+
+    /// Runs the control loop on simulated time; returns the last (duty, rpm) of both fans,
+    /// the hand-overs, and for how many ticks fan 1 was without control.
+    fn stall_run(dead: bool, seconds: u64) -> (Vec<(f32, f32)>, u64, u32) {
+        let rearms = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = channel();
+        let cfg = Config::default();
+        let sh = Arc::new(Shared {
+            snap: RwLock::new(Arc::new(Snapshot::default())),
+            history: RwLock::new(History::default()),
+            config: RwLock::new(cfg.clone()),
+            config_rev: AtomicU64::new(0),
+            tx: Mutex::new(tx),
+            quit: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            started: Instant::now(),
+            on_update: Mutex::new(None),
+        });
+        let mut e = Engine {
+            sh,
+            rx,
+            hub: Hub::simulated(Box::new(FakeEc { duty: [None; 2], broken: false, dead, rearms: rearms.clone() })),
+            cfg,
+            cfg_rev: 0,
+            dirty_since: None,
+            ctl: HashMap::new(),
+            overrides: ["fan1", "fan2"].map(|f| (f.to_string(), FanMode::Fixed { duty: 60.0 })).into(),
+            pinned: None,
+            boost_until: None,
+            paused: false,
+            critical: false,
+            critical_gpu: false,
+            cal_queue: VecDeque::new(),
+            cal: None,
+            auto: Automation::default(),
+            sys: sysinfo::System::new(),
+            alerts: VecDeque::new(),
+            seq: 0,
+            nbfc: None,
+            nbfc_job: None,
+            nbfc_asked: true,
+            builtin: Vec::new(),
+            gpu_fault: None,
+            chip_lost: false,
+            retake_at: None,
+        };
+        let (mut sensors, mut fans, mut extra) = (Vec::new(), Vec::new(), hw::Extra::default());
+        let start = Instant::now();
+        let mut without = 0;
+        for s in 0..seconds {
+            if s == 10 {
+                e.hub.set_many(&[("fan2".into(), Some(12.0))]);
+            }
+            e.hub.read(&mut sensors, &mut fans, &mut extra);
+            without += (s > 0 && !fans[0].manual) as u32;
+            e.control(&sensors, &fans, 1.0, start + Duration::from_secs(s));
+        }
+        e.hub.read(&mut sensors, &mut fans, &mut extra);
+        let stats = fans.iter().map(|f| (f.duty, f.rpm.unwrap())).collect();
+        (stats, rearms.load(Ordering::Relaxed), without)
+    }
+
+    #[test]
+    fn a_stalled_laptop_fan_is_taken_over_again() {
+        let (fans, rearms, without) = stall_run(false, 40);
+        assert_eq!(fans, [(60.0, 3000.0); 2]);
+        assert_eq!(rearms, 1);
+        assert!((2..=4).contains(&without), "{without}");
+    }
+
+    #[test]
+    fn a_dead_laptop_fan_is_given_up_on() {
+        let (fans, rearms, without) = stall_run(true, 600);
+        assert_eq!(fans, [(60.0, 3000.0), (0.0, 0.0)]);
+        assert_eq!(rearms, 3);
+        assert!(without <= 12, "{without}");
+    }
+
+    #[test]
+    fn stalled_fans_get_a_few_spaced_tries() {
+        assert!(may_rearm(0, None));
+        assert!(!may_rearm(1, Some(Duration::from_secs(30))) && may_rearm(1, Some(Duration::from_secs(61))));
+        assert!(!may_rearm(3, Some(Duration::from_secs(600))));
     }
 
     #[test]
